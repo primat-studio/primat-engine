@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    BloomParams params;
+} u_pc;
+
+layout(set = 0, binding = 0) uniform texture2D src_tex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_tex;
+layout(set = 0, binding = 2) uniform sampler linear_clamp;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ivec2 sz = imageSize(dst_tex);
+    if (gid.x >= uint(sz.x) || gid.y >= uint(sz.y)) {
+        return;
+    }
+
+    vec2 dst_uv = (vec2(gid) + 0.5) / vec2(float(sz.x), float(sz.y));
+    vec2 ts = u_pc.params.texel_threshold_knee.xy;
+
+    vec3 a   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2(-2.0, -2.0) * ts, 0.0).rgb;
+    vec3 b   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 0.0, -2.0) * ts, 0.0).rgb;
+    vec3 c   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 2.0, -2.0) * ts, 0.0).rgb;
+    vec3 d   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2(-2.0,  0.0) * ts, 0.0).rgb;
+    vec3 e   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv, 0.0).rgb;
+    vec3 f   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 2.0,  0.0) * ts, 0.0).rgb;
+    vec3 g   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2(-2.0,  2.0) * ts, 0.0).rgb;
+    vec3 h_s = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 0.0,  2.0) * ts, 0.0).rgb;
+    vec3 i   = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 2.0,  2.0) * ts, 0.0).rgb;
+
+    vec3 j = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2(-1.0, -1.0) * ts, 0.0).rgb;
+    vec3 k = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 1.0, -1.0) * ts, 0.0).rgb;
+    vec3 l = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2(-1.0,  1.0) * ts, 0.0).rgb;
+    vec3 m = R3D_SAMPLE_2D_LOD(src_tex, linear_clamp, dst_uv + vec2( 1.0,  1.0) * ts, 0.0).rgb;
+
+    vec3 out_rgb;
+    if (u_pc.params.radius_clamp_mip.w > 0.5) {
+        float thresh = max(u_pc.params.texel_threshold_knee.z, 0.0);
+        float knee = max(u_pc.params.texel_threshold_knee.w, 1e-4);
+        float hclamp = max(u_pc.params.radius_clamp_mip.y, 4.0);
+
+        a = bloom_prefilter(a, thresh, knee, hclamp);
+        b = bloom_prefilter(b, thresh, knee, hclamp);
+        c = bloom_prefilter(c, thresh, knee, hclamp);
+        d = bloom_prefilter(d, thresh, knee, hclamp);
+        e = bloom_prefilter(e, thresh, knee, hclamp);
+        f = bloom_prefilter(f, thresh, knee, hclamp);
+        g = bloom_prefilter(g, thresh, knee, hclamp);
+        h_s = bloom_prefilter(h_s, thresh, knee, hclamp);
+        i = bloom_prefilter(i, thresh, knee, hclamp);
+        j = bloom_prefilter(j, thresh, knee, hclamp);
+        k = bloom_prefilter(k, thresh, knee, hclamp);
+        l = bloom_prefilter(l, thresh, knee, hclamp);
+        m = bloom_prefilter(m, thresh, knee, hclamp);
+
+        vec3 g0 = (a + b + d + e) * 0.25;
+        vec3 g1 = (b + c + e + f) * 0.25;
+        vec3 g2 = (d + e + g + h_s) * 0.25;
+        vec3 g3 = (e + f + h_s + i) * 0.25;
+        vec3 g4 = (j + k + l + m) * 0.25;
+
+        float kw0 = karis_weight(g0) * 0.125;
+        float kw1 = karis_weight(g1) * 0.125;
+        float kw2 = karis_weight(g2) * 0.125;
+        float kw3 = karis_weight(g3) * 0.125;
+        float kw4 = karis_weight(g4) * 0.500;
+        out_rgb = (g0 * kw0 + g1 * kw1 + g2 * kw2 + g3 * kw3 + g4 * kw4) / max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-5);
+    } else {
+        out_rgb = e * 0.125
+            + (a + c + g + i) * 0.03125
+            + (b + d + f + h_s) * 0.0625
+            + (j + k + l + m) * 0.125;
+    }
+
+    imageStore(dst_tex, ivec2(gid), vec4(max(out_rgb, vec3(0.0)), 1.0));
+}

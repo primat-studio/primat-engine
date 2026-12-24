@@ -1,0 +1,149 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    TaaParams taa;
+} u_pc;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    FrameUniforms u_frame;
+};
+layout(set = 0, binding = 1) uniform texture2D curr_hdr;
+layout(set = 0, binding = 2) uniform texture2D prev_history;
+layout(set = 0, binding = 3) uniform texture2D velocity_tex;
+layout(set = 0, binding = 4) uniform texture2D curr_depth;
+layout(set = 0, binding = 5) uniform texture2D prev_depth;
+layout(set = 0, binding = 6) uniform texture2D curr_normal_rough;
+layout(set = 0, binding = 7) uniform texture2D prev_normal_rough;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dst_history;
+layout(set = 0, binding = 9) uniform sampler linear_clamp;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ivec2 sz = imageSize(dst_history);
+    if (gid.x >= uint(sz.x) || gid.y >= uint(sz.y)) {
+        return;
+    }
+
+    vec2 tex_size = vec2(float(sz.x), float(sz.y));
+    vec2 inv_res = u_pc.taa.inv_res_feedback_gamma.xy;
+    vec2 uv = (vec2(gid) + 0.5) * inv_res;
+
+    vec2 jitter_uv = vec2(
+         u_frame.jitter_prev_curr.z * 0.5,
+        -u_frame.jitter_prev_curr.w * 0.5
+    );
+
+    ivec2 max_coord = ivec2(sz.x - 1, sz.y - 1);
+    vec4 center_raw = texelFetch(curr_hdr, ivec2(gid), 0);
+
+    float best_depth = -1.0;
+    float min_depth_3x3 = 2.0;
+    ivec2 best_vel_coord = ivec2(gid);
+
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 ycocg_min = vec3( 1e9);
+    vec3 ycocg_max = vec3(-1e9);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sc = clamp(ivec2(gid) + ivec2(dx, dy), ivec2(0), max_coord);
+            float d = texelFetch(curr_depth, sc, 0).r;
+            if (d > best_depth) {
+                best_depth = d;
+                best_vel_coord = sc;
+            }
+            min_depth_3x3 = min(min_depth_3x3, d);
+
+            vec3 raw_rgb = max(texelFetch(curr_hdr, sc, 0).rgb, vec3(0.0));
+            vec3 s_yc = rgb_to_ycocg(tonemap_karis(raw_rgb));
+            m1 += s_yc;
+            m2 += s_yc * s_yc;
+            ycocg_min = min(ycocg_min, s_yc);
+            ycocg_max = max(ycocg_max, s_yc);
+        }
+    }
+
+    vec3 unjit_hdr = sample_catmull_rom_5tap_2d(curr_hdr, linear_clamp, clamp(uv + jitter_uv, vec2(0.0005), vec2(0.9995)), tex_size);
+    vec3 curr_yc = clamp(rgb_to_ycocg(tonemap_karis(max(unjit_hdr, vec3(0.0)))), ycocg_min, ycocg_max);
+    vec3 curr_unjit_rgb = max(untonemap_karis(max(ycocg_to_rgb(curr_yc), vec3(0.0))), vec3(0.0));
+    vec4 curr_unjit_rgba = vec4(curr_unjit_rgb, center_raw.a);
+
+    if (u_pc.taa.disocc_params.w > 0.5) {
+        imageStore(dst_history, ivec2(gid), curr_unjit_rgba);
+        return;
+    }
+
+    vec2 vel = texelFetch(velocity_tex, best_vel_coord, 0).rg;
+    vec2 prev_uv = uv - vel;
+
+    if (prev_uv.x <= 0.001 || prev_uv.x >= 0.999 || prev_uv.y <= 0.001 || prev_uv.y >= 0.999) {
+        imageStore(dst_history, ivec2(gid), curr_unjit_rgba);
+        return;
+    }
+
+    float speed_px = length(vel * tex_size);
+    bool is_static_accum = (u_pc.taa.inv_res_feedback_gamma.w > 1.8) && (speed_px < 0.02);
+
+    float d_curr = texelFetch(curr_depth, ivec2(gid), 0).r;
+    float d_prev = R3D_SAMPLE_DEPTH_2D(prev_depth, linear_clamp, prev_uv);
+    bool disoccluded = false;
+
+    if (!is_static_accum) {
+        if ((best_depth > 1e-6) && (d_prev <= 1e-6) && (min_depth_3x3 > 1e-6)) {
+            disoccluded = true;
+        } else if ((best_depth <= 1e-6) && (d_prev > 1e-6)) {
+            disoccluded = true;
+        } else if (d_curr > 1e-6 && d_prev > 1e-6) {
+            float z_curr = ndc_depth_to_linear_z(uv, d_curr, u_frame);
+            float z_prev = ndc_depth_to_linear_z(prev_uv, d_prev, u_frame);
+            float z_near_3x3 = ndc_depth_to_linear_z(uv, best_depth, u_frame);
+            float z_far_3x3 = (min_depth_3x3 > 1e-6) ? ndc_depth_to_linear_z(uv, min_depth_3x3, u_frame) : z_curr;
+            float z_lo = min(z_near_3x3, z_far_3x3);
+            float z_hi = max(z_near_3x3, z_far_3x3);
+            float interval_err = max(max(z_lo - z_prev, z_prev - z_hi), 0.0);
+            float depth_thresh = max(u_pc.taa.disocc_params.x, u_pc.taa.disocc_params.y * z_curr);
+            if (interval_err > depth_thresh) {
+                disoccluded = true;
+            }
+            vec3 n_curr = safe_norm3(texelFetch(curr_normal_rough, ivec2(gid), 0).xyz * 2.0 - 1.0, vec3(0.0, 1.0, 0.0));
+            vec3 n_prev = safe_norm3(R3D_SAMPLE_2D_LOD(prev_normal_rough, linear_clamp, prev_uv, 0.0).xyz * 2.0 - 1.0, n_curr);
+            if (dot(n_curr, n_prev) < u_pc.taa.disocc_params.z && speed_px > 0.25) {
+                disoccluded = true;
+            }
+        }
+    }
+
+    if (disoccluded) {
+        imageStore(dst_history, ivec2(gid), curr_unjit_rgba);
+        return;
+    }
+
+    vec3 hist_rgb = is_static_accum
+        ? max(texelFetch(prev_history, ivec2(gid), 0).rgb, vec3(0.0))
+        : sample_catmull_rom_5tap_2d(prev_history, linear_clamp, prev_uv, tex_size);
+    vec3 hist_yc = rgb_to_ycocg(tonemap_karis(hist_rgb));
+
+    vec3 mu = m1 * (1.0 / 9.0);
+    vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)));
+    float gamma = is_static_accum
+        ? 2.85
+        : mix(1.25, 0.95, clamp(speed_px * 0.25, 0.0, 1.0));
+
+    vec3 box_min = is_static_accum ? (mu - gamma * (sigma + vec3(0.015, 0.008, 0.008))) : max(ycocg_min, mu - gamma * sigma);
+    vec3 box_max = is_static_accum ? (mu + gamma * (sigma + vec3(0.015, 0.008, 0.008))) : min(ycocg_max, mu + gamma * sigma);
+    vec3 clamped_hist_yc = clamp(hist_yc, box_min, box_max);
+
+    float feedback = clamp(u_pc.taa.inv_res_feedback_gamma.z, 0.10, 1.0);
+    float base_history_w = clamp(1.0 - feedback, 0.0, 0.88);
+    float motion_drop = smoothstep(0.35, 4.5, speed_px);
+    float history_w = is_static_accum ? base_history_w : mix(min(base_history_w, 0.84), 0.16, motion_drop);
+
+    vec3 resolved_yc = mix(curr_yc, clamped_hist_yc, history_w);
+    vec3 resolved_rgb = max(untonemap_karis(max(ycocg_to_rgb(resolved_yc), vec3(0.0))), vec3(0.0));
+    imageStore(dst_history, ivec2(gid), vec4(resolved_rgb, center_raw.a));
+}

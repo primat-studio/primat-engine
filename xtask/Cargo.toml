@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+test-vulkan = [
+    "primat-gpu/test-vulkan",
+    "primat-render2d/test-vulkan",
+    "primat-render3d/test-vulkan",
+]
+
+[dependencies]
+primat-gpu = { workspace = true, default-features = false }
+primat-render2d = { workspace = true, default-features = false }
+primat-render3d = { workspace = true, default-features = false }
+primat-view3d = { workspace = true }
+glam.workspace = true

@@ -1,0 +1,56 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    HiZParams params;
+} u_pc;
+
+layout(set = 0, binding = 0) uniform texture2D src_hiz;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D dst_hiz;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint dst_w = u_pc.params.src_dst_dims.z;
+    uint dst_h = u_pc.params.src_dst_dims.w;
+    if (gid.x >= dst_w || gid.y >= dst_h) {
+        return;
+    }
+
+    uint src_w = u_pc.params.src_dst_dims.x;
+    uint src_h = u_pc.params.src_dst_dims.y;
+    uvec2 base = gid * 2u;
+    uvec2 max_c = uvec2(max(src_w, 1u) - 1u, max(src_h, 1u) - 1u);
+
+    vec2 d00 = texelFetch(src_hiz, ivec2(min(base + uvec2(0u, 0u), max_c)), 0).rg;
+    vec2 d10 = texelFetch(src_hiz, ivec2(min(base + uvec2(1u, 0u), max_c)), 0).rg;
+    vec2 d01 = texelFetch(src_hiz, ivec2(min(base + uvec2(0u, 1u), max_c)), 0).rg;
+    vec2 d11 = texelFetch(src_hiz, ivec2(min(base + uvec2(1u, 1u), max_c)), 0).rg;
+
+    float min_z = min(min(d00.x, d10.x), min(d01.x, d11.x));
+    float max_z = max(max(d00.y, d10.y), max(d01.y, d11.y));
+
+    bool odd_x = ((src_w & 1u) != 0u) && (gid.x + 1u == dst_w) && (base.x + 2u < src_w);
+    bool odd_y = ((src_h & 1u) != 0u) && (gid.y + 1u == dst_h) && (base.y + 2u < src_h);
+    if (odd_x) {
+        vec2 e0 = texelFetch(src_hiz, ivec2(min(base + uvec2(2u, 0u), max_c)), 0).rg;
+        vec2 e1 = texelFetch(src_hiz, ivec2(min(base + uvec2(2u, 1u), max_c)), 0).rg;
+        min_z = min(min_z, min(e0.x, e1.x));
+        max_z = max(max_z, max(e0.y, e1.y));
+    }
+    if (odd_y) {
+        vec2 e0 = texelFetch(src_hiz, ivec2(min(base + uvec2(0u, 2u), max_c)), 0).rg;
+        vec2 e1 = texelFetch(src_hiz, ivec2(min(base + uvec2(1u, 2u), max_c)), 0).rg;
+        min_z = min(min_z, min(e0.x, e1.x));
+        max_z = max(max_z, max(e0.y, e1.y));
+    }
+    if (odd_x && odd_y) {
+        vec2 ec = texelFetch(src_hiz, ivec2(min(base + uvec2(2u, 2u), max_c)), 0).rg;
+        min_z = min(min_z, ec.x);
+        max_z = max(max_z, ec.y);
+    }
+
+    imageStore(dst_hiz, ivec2(gid), vec4(min_z, max_z, 0.0, 0.0));
+}

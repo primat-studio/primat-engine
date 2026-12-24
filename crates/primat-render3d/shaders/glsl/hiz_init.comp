@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "tonemap_shared.h"
+
+layout(set = 0, binding = 0) uniform texture2D src_depth;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D dst_hiz_mip0;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ivec2 sz = imageSize(dst_hiz_mip0);
+    if (gid.x >= uint(sz.x) || gid.y >= uint(sz.y)) {
+        return;
+    }
+    float d = texelFetch(src_depth, ivec2(gid), 0).r;
+    imageStore(dst_hiz_mip0, ivec2(gid), vec4(d, d, 0.0, 0.0));
+}

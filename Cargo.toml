@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/primat-gpu",
+    "crates/primat-render2d",
+    "crates/primat-render3d",
+    "crates/primat-ui",
+    "crates/primat-engine",
+    "crates/primat-view3d",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/primat-studio/primat-engine"
+homepage = "https://primat.studio"
+readme = "README.md"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = "0.34.4"
+raw-window-handle = "0.6"
+winit = "0.30"
+muda = { version = "0.22", default-features = false }
+accesskit = "0.25.2"
+accesskit_winit = "0.34.3"
+lyon_path = "1.0"
+lyon_tessellation = "1.0"
+cosmic-text = "0.19"
+etagere = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSObject", "NSRange", "NSArray", "NSData", "NSGeometry", "NSAutoreleasePool", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLArgument", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLBlitCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLFunctionConstantValues", "MTLCounters", "MTLTexture", "MTLBuffer", "MTLLibrary", "MTLRenderPipeline", "MTLRenderPass", "MTLSampler", "MTLDepthStencil", "MTLTypes", "MTLPixelFormat", "MTLResource", "MTLDrawable", "MTLVertexDescriptor", "block2", "dispatch2", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSWindow", "NSButton", "NSControl", "NSApplication", "NSPasteboard", "NSResponder", "objc2-quartz-core", "objc2-core-foundation"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+libloading = "0.9.1"
+
+primat-gpu = { path = "crates/primat-gpu", version = "0.1.0", default-features = false }
+primat-render2d = { path = "crates/primat-render2d", version = "0.1.0", default-features = false }
+primat-render3d = { path = "crates/primat-render3d", version = "0.1.0", default-features = false }
+primat-ui = { path = "crates/primat-ui", version = "0.1.0", default-features = false }
+primat-engine = { path = "crates/primat-engine", version = "0.1.0", default-features = false }
+primat-view3d = { path = "crates/primat-view3d", version = "0.1.0", default-features = false }
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+

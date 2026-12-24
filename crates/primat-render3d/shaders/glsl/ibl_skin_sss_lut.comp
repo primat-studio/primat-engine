@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "surface_models_shared.h"
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    IblBakeParams params;
+} u_pc;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D dst_sss_lut;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    uint sz = u_pc.params.dims_mip_samples.x;
+    if (gid.x >= sz || gid.y >= sz) {
+        return;
+    }
+
+    float inv_sz = 1.0 / float(max(sz, 1u));
+    float u = (float(gid.x) + 0.5) * inv_sz;
+    float v = (float(gid.y) + 0.5) * inv_sz;
+
+    float cos_theta = clamp(u * 2.0 - 1.0, -1.0, 1.0);
+    float theta = acos(cos_theta);
+
+    float max_inv_r = (u_pc.params.roughness_and_sss.y > 1.0) ? u_pc.params.roughness_and_sss.y : 125.0;
+    float inv_r = max(v * max_inv_r, 0.1);
+    float sphere_r = 1.0 / inv_r;
+
+    float sss_scale = (u_pc.params.roughness_and_sss.z > 0.05) ? u_pc.params.roughness_and_sss.z : 1.0;
+    vec3 d_rgb = vec3(0.00367, 0.00137, 0.00068) * sss_scale;
+
+    const uint kSteps = 256u;
+    float dx = kTwoPi / float(kSteps);
+
+    vec3 num = vec3(0.0);
+    vec3 den = vec3(0.0);
+
+    for (uint i = 0u; i < kSteps; ++i) {
+        float x = -kPi + (float(i) + 0.5) * dx;
+        float s = abs(x) * sphere_r;
+        vec3 w = 0.25 * exp(-s / d_rgb) + 0.75 * exp(-s / (3.0 * d_rgb));
+        float irrad = max(cos(theta + x), 0.0);
+        num += w * irrad;
+        den += w;
+    }
+
+    vec3 wrapped_diffuse = clamp(num / max(den, vec3(1e-6)), vec3(0.0), vec3(1.0));
+    imageStore(dst_sss_lut, ivec2(gid), vec4(wrapped_diffuse, max(cos_theta, 0.0)));
+}

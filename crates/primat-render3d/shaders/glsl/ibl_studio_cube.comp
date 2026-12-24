@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "surface_models_shared.h"
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    IblBakeParams params;
+} u_pc;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2DArray dst_cube_mip0;
+
+void main() {
+    uvec3 gid = gl_GlobalInvocationID;
+    uint sz = u_pc.params.dims_mip_samples.x;
+    if (gid.x >= sz || gid.y >= sz || gid.z >= 6u) {
+        return;
+    }
+    float inv_sz = 1.0 / float(max(sz, 1u));
+    float u = ((float(gid.x) + 0.5) * inv_sz) * 2.0 - 1.0;
+    float v = ((float(gid.y) + 0.5) * inv_sz) * 2.0 - 1.0;
+    vec3 dir = cubemap_face_dir(gid.z, u, v);
+    vec3 rad = eval_studio_hdr_radiance(dir, 0.0);
+    imageStore(dst_cube_mip0, ivec3(gid), vec4(rad, 1.0));
+}

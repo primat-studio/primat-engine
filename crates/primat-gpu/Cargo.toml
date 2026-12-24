@@ -1,0 +1,36 @@
+[package]
+name = "primat-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "GPU abstraction and resource management with native Metal and Vulkan backends."
+keywords = ["primat", "gpu", "metal", "vulkan", "graphics"]
+categories = ["rendering::graphics-api", "graphics"]
+
+[features]
+default = []
+# Developer-only exception enabling the Vulkan 1.4 backend on macOS (KosmicKrisp).
+test-vulkan = ["dep:ash", "dep:libloading"]
+
+[dependencies]
+bytemuck.workspace = true
+raw-window-handle.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash.workspace = true
+libloading.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-metal.workspace = true
+objc2-quartz-core.workspace = true
+objc2-app-kit.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+ash = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }

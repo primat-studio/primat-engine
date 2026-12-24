@@ -1,0 +1,15 @@
+[package]
+name = "primat-view3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Backend-independent 3D scene, geometry, material, camera and viewport contracts."
+keywords = ["primat", "graphics-3d", "geometry", "scene", "materials"]
+categories = ["rendering", "graphics"]
+
+[dependencies]
+primat-gpu = { workspace = true, default-features = false }
+glam.workspace = true

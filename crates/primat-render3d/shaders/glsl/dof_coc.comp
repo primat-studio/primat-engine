@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : enable
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "tonemap_shared.h"
+
+layout(push_constant) uniform Push {
+    DofParams dof;
+} u_pc;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    FrameUniforms u_frame;
+};
+layout(set = 0, binding = 1) uniform texture2D src_hdr;
+layout(set = 0, binding = 2) uniform texture2D depth_tex;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst_coc_hdr;
+layout(set = 0, binding = 4) uniform sampler linear_clamp;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ivec2 sz = imageSize(dst_coc_hdr);
+    if (gid.x >= uint(sz.x) || gid.y >= uint(sz.y)) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(sz.x), float(sz.y));
+    vec3 hdr = R3D_SAMPLE_2D_LOD(src_hdr, linear_clamp, uv, 0.0).rgb;
+    float d = R3D_SAMPLE_DEPTH_2D(depth_tex, linear_clamp, uv);
+    float lin_z = ndc_depth_to_linear_z(uv, d, u_frame);
+
+    float focus_dist = max(u_pc.dof.lens_params.x, 0.06);
+    float coc_scale = clamp(u_pc.dof.lens_params.y, 0.0, 5.0);
+    float max_r = clamp(u_pc.dof.lens_params.z, 1.0, 12.0);
+
+    float signed_coc = ((lin_z - focus_dist) / max(lin_z, 0.05)) * coc_scale * max_r;
+    signed_coc = clamp(signed_coc, -max_r, max_r);
+
+    imageStore(dst_coc_hdr, ivec2(gid), vec4(hdr, signed_coc));
+}

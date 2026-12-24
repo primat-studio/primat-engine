@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2025]
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config \
+            libxkbcommon-dev libwayland-dev \
+            libfontconfig1-dev fonts-dejavu-core
+
+      - name: Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          xcrun -sdk macosx metal --version || \
+            xcodebuild -downloadComponent MetalToolchain
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Compile all tests
+        run: cargo test --workspace --all-targets --no-run
+
+      - name: Unit tests
+        run: cargo test --workspace --lib
+
+      - name: Contract tests
+        run: |
+          cargo test --workspace \
+            --test gpu_core_contracts \
+            --test view3d_contracts \
+            --test ui_contracts \
+            --test app_contract_tests
+
+      - name: Vulkan compilation on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --workspace --all-targets \
+            --features test-vulkan -- -D warnings

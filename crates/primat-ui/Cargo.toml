@@ -1,0 +1,16 @@
+[package]
+name = "primat-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "GPU-accelerated UI toolkit with typed components, layout, input and accessibility."
+keywords = ["primat", "ui", "gui", "widgets", "accessibility"]
+categories = ["gui", "graphics"]
+
+[dependencies]
+primat-gpu = { workspace = true, default-features = false }
+primat-render2d = { workspace = true, default-features = false }
+accesskit.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "primat-render3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "Real-time physically based 3D renderer with compositional materials and specialized shaders."
+keywords = ["primat", "graphics-3d", "rendering", "pbr", "shaders"]
+categories = ["rendering::engine", "graphics"]
+
+[features]
+default = []
+test-vulkan = ["primat-gpu/test-vulkan"]
+
+[dependencies]
+primat-gpu = { workspace = true, default-features = false }
+primat-view3d = { workspace = true, default-features = false }
+glam.workspace = true
+bytemuck.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { workspace = true, features = ["MTLDataType"] }

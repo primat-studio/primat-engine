@@ -1,0 +1,23 @@
+[package]
+name = "primat-render2d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+description = "GPU-accelerated 2D renderer for vector graphics, text and viewport composition."
+keywords = ["primat", "graphics-2d", "rendering", "vector-graphics", "text"]
+categories = ["rendering::engine", "graphics"]
+
+[features]
+default = []
+test-vulkan = ["primat-gpu/test-vulkan"]
+
+[dependencies]
+primat-gpu = { workspace = true, default-features = false }
+bytemuck.workspace = true
+lyon_path.workspace = true
+lyon_tessellation.workspace = true
+cosmic-text.workspace = true
+etagere.workspace = true
