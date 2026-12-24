@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_char};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use ash::vk;
 
@@ -158,8 +158,7 @@ impl VulkanDeviceCore {
         let device_id = derive_device_id(&props);
 
         let mut device_local_heap_bytes = 0u64;
-        for i in 0..(mem_props.memory_heap_count as usize) {
-            let heap = mem_props.memory_heaps[i];
+        for heap in &mem_props.memory_heaps[..mem_props.memory_heap_count as usize] {
             if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
                 device_local_heap_bytes = device_local_heap_bytes.saturating_add(heap.size);
             }
@@ -217,11 +216,12 @@ impl VulkanDeviceCore {
         preferred: vk::MemoryPropertyFlags,
     ) -> Option<u32> {
         let count = self.mem_props.memory_type_count as usize;
+        let memory_types = &self.mem_props.memory_types[..count];
         if !preferred.is_empty() {
             let full = required | preferred;
-            for idx in 0..count {
+            for (idx, memory_type) in memory_types.iter().enumerate() {
                 if (type_bits & (1u32 << idx)) != 0
-                    && self.mem_props.memory_types[idx]
+                    && memory_type
                         .property_flags
                         .contains(full)
                 {
@@ -229,9 +229,9 @@ impl VulkanDeviceCore {
                 }
             }
         }
-        for idx in 0..count {
+        for (idx, memory_type) in memory_types.iter().enumerate() {
             if (type_bits & (1u32 << idx)) != 0
-                && self.mem_props.memory_types[idx]
+                && memory_type
                     .property_flags
                     .contains(required)
             {
@@ -260,6 +260,7 @@ impl VulkanDeviceCore {
 fn ensure_macos_kosmickrisp_env() {
     #[cfg(target_os = "macos")]
     {
+        use std::{path::Path, sync::Once};
         static INIT_KOSMICKRISP: Once = Once::new();
         INIT_KOSMICKRISP.call_once(|| {
             if std::env::var_os("VK_DRIVER_FILES").is_none()

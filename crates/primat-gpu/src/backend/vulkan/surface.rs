@@ -189,7 +189,7 @@ impl VulkanGpu {
     fn finish_attach_vk_surface(
         &mut self,
         surface: vk::SurfaceKHR,
-        macos_layer: PlatformMacosLayer,
+        _macos_layer: PlatformMacosLayer,
         extent_px: Extent2D,
         scale: f64,
         vsync: bool,
@@ -235,10 +235,8 @@ impl VulkanGpu {
             vsync,
             bundle: None,
             #[cfg(target_os = "macos")]
-            metal_layer: macos_layer,
+            metal_layer: _macos_layer,
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = macos_layer;
 
         self.surfaces.insert(id, surf_obj);
         if !extent_px.is_empty() {

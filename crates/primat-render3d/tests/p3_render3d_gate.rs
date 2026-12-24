@@ -685,7 +685,7 @@ fn p3_alpha_masked_shadows_debug_views_fiber_fringe_order_and_profiling_levels()
     let sdr_ssr = gpu
         .readback_texture_rgba8_for_test(renderer.view_sdr_texture(ViewId(0)).unwrap())
         .unwrap();
-    let max_conf_r = sdr_ssr.chunks_exact(4).map(|p| p[0]).max().unwrap_or(0);
+    let max_conf_r = sdr_ssr.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap_or(0);
     assert!(
         max_conf_r > 40,
         "SsrConfidence debug mode must run Hi-Z + SSR and visualize reflection hit confidence, max_r={max_conf_r}"

@@ -136,7 +136,7 @@ fn make_fiber_ribbon(mesh_id: MeshId) -> MeshCreate {
 fn mean_rgba_luma(rgba: &[u8]) -> f64 {
     let mut sum = 0.0_f64;
     let px = rgba.len() / 4;
-    for chunk in rgba.chunks_exact(4) {
+    for chunk in rgba.as_chunks::<4>().0 {
         sum += 0.2126 * chunk[0] as f64 + 0.7152 * chunk[1] as f64 + 0.0722 * chunk[2] as f64;
     }
     sum / px.max(1) as f64

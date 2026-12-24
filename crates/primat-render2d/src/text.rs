@@ -598,7 +598,7 @@ impl TextEngine {
             SwashContent::SubpixelMask => {
                 // Convert RGB subpixel coverage into smooth luma grayscale coverage
                 let mut mono = Vec::with_capacity((w * h) as usize);
-                for px in image.data.chunks_exact(3) {
+                for px in image.data.as_chunks::<3>().0 {
                     let avg = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
                     mono.push(avg);
                 }

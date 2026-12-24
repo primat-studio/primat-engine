@@ -350,7 +350,7 @@ impl VulkanGpu {
         let raw = self.readback_texture_raw_bytes_for_test(id)?;
         let count = meta.desc.extent_px.pixel_count();
         let mut out = Vec::with_capacity(count);
-        for px in raw.chunks_exact(8) {
+        for px in raw.as_chunks::<8>().0 {
             let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
             let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
             let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
@@ -370,7 +370,7 @@ impl VulkanGpu {
         let mut raw = self.readback_texture_raw_bytes_for_test(id)?;
         if meta.desc.format == TextureFormat::Rgba16Float {
             let mut rgba8 = Vec::with_capacity(meta.desc.extent_px.pixel_count() * 4);
-            for px in raw.chunks_exact(8) {
+            for px in raw.as_chunks::<8>().0 {
                 for ch in 0..4 {
                     let bits = u16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]);
                     let v = (f16_to_f32(bits).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -380,7 +380,7 @@ impl VulkanGpu {
             return Ok(rgba8);
         }
         if meta.desc.format.is_bgra() {
-            for px in raw.chunks_exact_mut(4) {
+            for px in raw.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
