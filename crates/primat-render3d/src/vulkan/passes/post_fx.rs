@@ -279,8 +279,7 @@ pub fn encode_bloom_passes(
     let hclamp = plan.frame_uniforms.post_params3[2];
 
     let mut src_id = scene_hdr;
-    for lvl in 0..5usize {
-        let dst_id = bloom.down[lvl];
+    for (lvl, &dst_id) in bloom.down[..5].iter().enumerate() {
         gpu.transition_image(cmd, src_id, ro)?;
         gpu.transition_image(cmd, dst_id, vk::ImageLayout::GENERAL)?;
 

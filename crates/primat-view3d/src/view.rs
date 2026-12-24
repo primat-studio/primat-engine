@@ -663,9 +663,7 @@ impl ViewportSlotRing {
 
     /// Resets all slots after device loss.
     pub fn reset_after_device_loss(&mut self) {
-        for st in &mut self.slots {
-            *st = SlotState::Idle;
-        }
+        self.slots.fill(SlotState::Idle);
         self.displayed_slot = None;
         self.pending_latest_revision = None;
     }

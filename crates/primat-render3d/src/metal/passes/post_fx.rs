@@ -164,8 +164,7 @@ pub fn encode_bloom_passes(
     let hclamp = plan.frame_uniforms.post_params3[2];
 
     let mut src_id = scene_hdr;
-    for lvl in 0..5usize {
-        let dst_id = bloom.down[lvl];
+    for (lvl, &dst_id) in bloom.down[..5].iter().enumerate() {
         let src_mtl = gpu.mtl_texture(src_id)?;
         let dst_mtl = gpu.mtl_texture(dst_id)?;
         let sw = src_mtl.width().max(1) as f32;

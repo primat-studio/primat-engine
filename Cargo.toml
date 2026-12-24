@@ -45,7 +45,6 @@ primat-gpu = { path = "crates/primat-gpu", version = "0.1.0", default-features =
 primat-render2d = { path = "crates/primat-render2d", version = "0.1.0", default-features = false }
 primat-render3d = { path = "crates/primat-render3d", version = "0.1.0", default-features = false }
 primat-ui = { path = "crates/primat-ui", version = "0.1.0", default-features = false }
-primat-engine = { path = "crates/primat-engine", version = "0.1.0", default-features = false }
 primat-view3d = { path = "crates/primat-view3d", version = "0.1.0", default-features = false }
 
 [profile.dev]
