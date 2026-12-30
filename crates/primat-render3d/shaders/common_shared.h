@@ -72,6 +72,10 @@ R3D_CONST uint kDebugViewFiberDiffuse      = 14u;
 R3D_CONST uint kDebugViewFiberSpecular     = 15u;
 R3D_CONST uint kDebugViewFiberTransmission = 16u;
 R3D_CONST uint kDebugViewLinearDepth       = 17u;
+R3D_CONST uint kDebugViewWireframe         = 18u;
+R3D_CONST uint kDebugViewPointCloud        = 19u;
+R3D_CONST uint kDebugViewClay              = 20u;
+R3D_CONST uint kDebugViewXRay              = 21u;
 
 R3D_CONST uint kFrameFlagHasScreenAO       = 1u << 0;
 R3D_CONST uint kFrameFlagHasContactShadows = 1u << 1;
@@ -88,6 +92,7 @@ R3D_CONST uint kPartFlagScreenSSS          = 1u << 2;
 R3D_CONST uint kPartFlagAlphaMasked        = 1u << 3;
 R3D_CONST uint kPartFlagTransparent        = 1u << 4;
 R3D_CONST uint kPartFlagAlphaToCoverage    = 1u << 5;
+R3D_CONST uint kPartFlagIndexU16           = 1u << 6;
 
 R3D_CONST uint kStdTexFlagAlbedo           = 1u << 0;
 R3D_CONST uint kStdTexFlagNormal           = 1u << 1;
@@ -274,31 +279,47 @@ struct R3D_ALIGN16 GpuTubularSegment {
     float4 axial_bounds;
 };
 
+struct R3D_ALIGN16 GpuLocalizedTissueSpot {
+    float4 pos_radius;
+    float4 normal_aspect;
+    float4 pigment_elev;
+    float4 shape_sel;
+};
+
+struct R3D_ALIGN16 GpuTissueRegionHighlight {
+    float4 center_active;
+    float4 inv_extents_mirror;
+    float4 color_alpha;
+};
+
 struct R3D_ALIGN16 GpuComposableTissueMaterial {
-    float4            ref_origin_inv_scale;
-    float4            ref_band_and_flags;
-    float4            primary_ext_conc;
-    float4            secondary_ext_warmth;
-    float4            substrate_and_opt_scale;
-    float4            perfusion_ext_density;
-    float4            venous_tint_perf_scale;
-    float4            sss_scatter_strength;
-    float4            thin_slab_ext_thick;
-    float4            chromophore_extra;
-    float4            macules_and_coat;
-    float4            wrinkles_and_keratin;
-    float4            mucosal_follicle_fuzz;
-    float4            canopy_root_shadow_rgb;
-    float4            canopy_and_stylize;
-    float4            radial_landmark_pos_en;
-    float4            landmarks_params;
-    float4            scar_start_intensity;
-    float4            scar_end_blush;
-    float4            scar_ab_inv_len_sq;
-    float4            light_hint_highlight;
-    float4            tubular_params;
-    float4            tubular_meta;
-    GpuTubularSegment segments[20];
+    float4                   ref_origin_inv_scale;
+    float4                   ref_band_and_flags;
+    float4                   primary_ext_conc;
+    float4                   secondary_ext_warmth;
+    float4                   substrate_and_opt_scale;
+    float4                   perfusion_ext_density;
+    float4                   venous_tint_perf_scale;
+    float4                   sss_scatter_strength;
+    float4                   thin_slab_ext_thick;
+    float4                   chromophore_extra;
+    float4                   macules_and_coat;
+    float4                   wrinkles_and_keratin;
+    float4                   mucosal_follicle_fuzz;
+    float4                   canopy_root_shadow_rgb;
+    float4                   canopy_and_stylize;
+    float4                   radial_landmark_pos_en;
+    float4                   landmarks_params;
+    float4                   scar_start_intensity;
+    float4                   scar_end_blush;
+    float4                   scar_ab_inv_len_sq;
+    float4                   light_hint_highlight;
+    float4                   tubular_params;
+    float4                   tubular_meta;
+    GpuTubularSegment        segments[20];
+    float4                   spot_meta;
+    GpuTissueRegionHighlight region_highlight;
+    GpuLocalizedTissueSpot   localized_spots[32];
 };
 
 struct R3D_ALIGN16 GpuRefractiveChamberMaterial {
@@ -382,8 +403,13 @@ static_assert(sizeof(GpuWetSurfaceMaterial) == 64, "GpuWetSurfaceMaterial must b
 static_assert(sizeof(GpuFiberMaterial) == 48, "GpuFiberMaterial must be 48 bytes");
 static_assert(sizeof(GpuUnlitMaterial) == 32, "GpuUnlitMaterial must be 32 bytes");
 static_assert(sizeof(GpuTubularSegment) == 112, "GpuTubularSegment must be 112 bytes");
-static_assert(sizeof(GpuComposableTissueMaterial) == 2608, "GpuComposableTissueMaterial must be 2608 bytes");
+static_assert(sizeof(GpuLocalizedTissueSpot) == 64, "GpuLocalizedTissueSpot must be 64 bytes");
+static_assert(sizeof(GpuTissueRegionHighlight) == 48, "GpuTissueRegionHighlight must be 48 bytes");
+static_assert(sizeof(GpuComposableTissueMaterial) == 4720, "GpuComposableTissueMaterial must be 4720 bytes");
 static_assert(R3D_OFFSETOF(GpuComposableTissueMaterial, segments) == 368, "GpuComposableTissueMaterial.segments offset");
+static_assert(R3D_OFFSETOF(GpuComposableTissueMaterial, spot_meta) == 2608, "GpuComposableTissueMaterial.spot_meta offset");
+static_assert(R3D_OFFSETOF(GpuComposableTissueMaterial, region_highlight) == 2624, "GpuComposableTissueMaterial.region_highlight offset");
+static_assert(R3D_OFFSETOF(GpuComposableTissueMaterial, localized_spots) == 2672, "GpuComposableTissueMaterial.localized_spots offset");
 static_assert(sizeof(GpuRefractiveChamberMaterial) == 224, "GpuRefractiveChamberMaterial must be 224 bytes");
 static_assert(sizeof(GpuMineralizedWetMaterial) == 272, "GpuMineralizedWetMaterial must be 272 bytes");
 static_assert(sizeof(IblBakeParams) == 32, "IblBakeParams must be 32 bytes");

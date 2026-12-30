@@ -113,7 +113,9 @@ impl VulkanDeviceCore {
             .independent_blend(sup10.independent_blend == vk::TRUE)
             .sample_rate_shading(sup10.sample_rate_shading == vk::TRUE)
             .sampler_anisotropy(sup10.sampler_anisotropy == vk::TRUE)
-            .image_cube_array(sup10.image_cube_array == vk::TRUE);
+            .image_cube_array(sup10.image_cube_array == vk::TRUE)
+            .fill_mode_non_solid(sup10.fill_mode_non_solid == vk::TRUE)
+            .large_points(sup10.large_points == vk::TRUE);
 
         let mut enabled_v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)

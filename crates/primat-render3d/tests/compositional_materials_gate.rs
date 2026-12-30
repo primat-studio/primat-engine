@@ -14,13 +14,14 @@ use primat_gpu::{Extent2D, NativeGpu};
 use primat_render3d::{MaterialTable, Renderer3d};
 use primat_view3d::{
     AaMode, AoQualityMode, AreaCatchlightDesc, CameraDesc, ComposableTissueMaterialDesc,
-    DielectricShellMaterialDesc, EnvironmentDesc, EnvironmentId, FiberAttributes,
+    DebugViewMode, DielectricShellMaterialDesc, EnvironmentDesc, EnvironmentId, FiberAttributes,
     FiberMaterialDesc, IndexData, LayeredSurfaceMaterialDesc, LightDesc3D, LightId,
-    MaterialAlphaMode, MaterialDesc, MaterialId, MeshCreate, MeshId,
+    LocalizedTissueSpotDesc, MaterialAlphaMode, MaterialDesc, MaterialId, MeshCreate, MeshId,
     MineralizedWetSurfaceMaterialDesc, OpticalIrisZoneDesc, PartDesc, PartId,
     RefractiveChamberMaterialDesc, RequestViewResult, SceneDelta3D, SceneId, ShadowQualityMode,
-    SkyboxMode, StandardMaterialDesc, SurfaceAttributes, TubularSegmentDesc, TubularSegmentKind,
-    UnlitMaterialDesc, VertexStreams, ViewId, ViewQuality, ViewRequest3D, WetSurfaceMaterialDesc,
+    SkyboxMode, StandardMaterialDesc, SurfaceAttributes, TissueRegionHighlightDesc,
+    TubularSegmentDesc, TubularSegmentKind, UnlitMaterialDesc, VertexStreams, ViewId, ViewQuality,
+    ViewRequest3D, WetSurfaceMaterialDesc,
 };
 
 fn build_rich_sphere(
@@ -620,6 +621,245 @@ fn compositional_all_9_material_classes_render_full_pipeline_on_gpu() {
     assert!(
         (luma_with_shell - luma_bare_chamber).abs() > 0.8,
         "DielectricShell dome + AreaCatchlight must measurably contribute over bare RefractiveChamber ({luma_with_shell:.2} vs {luma_bare_chamber:.2})"
+    );
+
+    renderer.shutdown(&mut gpu);
+}
+
+#[test]
+fn diagnostic_view_modes_and_localized_tissue_spots_on_gpu() {
+    let mut gpu = NativeGpu::create_system_default().expect("GPU device");
+    let mut renderer = Renderer3d::new(&mut gpu).expect("Renderer3d::new");
+
+    let scene_id = SceneId(2027);
+    let mut delta = SceneDelta3D::new(scene_id, 1);
+    delta.environment = Some(EnvironmentDesc {
+        env_id: EnvironmentId::DEFAULT,
+        skybox: SkyboxMode::SolidColor([0.015, 0.018, 0.024, 1.0]),
+        intensity_multiplier: 1.15,
+        rotation_yaw_rad: 0.0,
+        sh_irradiance_override: None,
+        revision: 1,
+    });
+
+    let sphere_tissue = build_rich_sphere(
+        MeshId(1),
+        0.22,
+        36,
+        24,
+        |_u, _v, _n| [0.25, 0.0, 0.25, 0.45],
+        |_u, _v, _n| [0.0, 0.0],
+    );
+    let sphere_inner = build_rich_sphere(
+        MeshId(2),
+        0.10,
+        20,
+        16,
+        |_u, _v, _n| [0.85, 0.0, 0.5, 0.2],
+        |_u, _v, _n| [0.8, 0.0],
+    );
+    delta.create_meshes.push(sphere_tissue);
+    delta.create_meshes.push(sphere_inner);
+    delta.create_meshes.push(build_fiber_bundle(MeshId(3)));
+
+    let base_tissue = ComposableTissueMaterialDesc::default();
+    delta
+        .upsert_materials
+        .push((MaterialId(1), MaterialDesc::ComposableTissue(base_tissue)));
+    delta.upsert_materials.push((
+        MaterialId(2),
+        MaterialDesc::MineralizedWetSurface(MineralizedWetSurfaceMaterialDesc::default()),
+    ));
+    delta.upsert_materials.push((
+        MaterialId(3),
+        MaterialDesc::Fiber(FiberMaterialDesc::default()),
+    ));
+
+    delta.upsert_parts.push(PartDesc {
+        part_id: PartId(1),
+        mesh_id: MeshId(1),
+        material_id: MaterialId(1),
+        world_transform: Mat4::IDENTITY,
+        ..Default::default()
+    });
+    delta.upsert_parts.push(PartDesc {
+        part_id: PartId(2),
+        mesh_id: MeshId(2),
+        material_id: MaterialId(2),
+        world_transform: Mat4::from_translation(Vec3::new(0.0, 0.0, -0.02)),
+        ..Default::default()
+    });
+    delta.upsert_parts.push(PartDesc {
+        part_id: PartId(3),
+        mesh_id: MeshId(3),
+        material_id: MaterialId(3),
+        world_transform: Mat4::from_translation(Vec3::new(0.0, 0.16, 0.06)),
+        ..Default::default()
+    });
+
+    delta.upsert_lights.push((
+        LightId(1),
+        LightDesc3D::Directional {
+            direction: Vec3::new(-0.45, -0.55, -0.70).normalize(),
+            color_linear: [1.0, 0.98, 0.95],
+            intensity_lux: 18_000.0,
+            cast_shadows: true,
+            shadow_bias: 0.001,
+            shadow_normal_bias: 0.01,
+            shadow_resolution_hint: 1024,
+            bulb_radius: 0.03,
+        },
+    ));
+    renderer.apply_scene_delta(&mut gpu, &delta).unwrap();
+
+    let ext = Extent2D::new(192, 192);
+    let mut base_req = ViewRequest3D {
+        view_id: ViewId(1),
+        scene_id,
+        scene_revision: 1,
+        camera: CameraDesc {
+            eye: Vec3::new(0.0, 0.0, 0.85),
+            target: Vec3::ZERO,
+            up: Vec3::Y,
+            fov_y_rad: 36.0_f32.to_radians(),
+            ortho_half_height: None,
+            near: 0.05,
+            far: 10.0,
+            camera_revision: 1,
+        },
+        extent_px: ext,
+        quality: ViewQuality {
+            aa_mode: AaMode::SpatialEdge1x,
+            ao_mode: AoQualityMode::GtaoHalfBalanced,
+            shadow_mode: ShadowQualityMode::Pcf3x3,
+            ..ViewQuality::balanced_default()
+        },
+        ..Default::default()
+    };
+
+    // 1. Verify all 6 viewport diagnostic shading modes render cleanly & distinctly.
+    let modes = [
+        ("Final", DebugViewMode::Final),
+        ("Wireframe", DebugViewMode::Wireframe),
+        ("PointCloud", DebugViewMode::PointCloud),
+        ("Clay", DebugViewMode::Clay),
+        ("XRay", DebugViewMode::XRay),
+        ("WorldNormal", DebugViewMode::WorldNormal),
+    ];
+    let mut renders: Vec<(&str, Vec<u8>)> = Vec::with_capacity(modes.len());
+    for (idx, (label, mode)) in modes.iter().enumerate() {
+        let mut r = base_req.clone();
+        r.view_id = ViewId((idx + 1) as u32);
+        r.debug_mode = *mode;
+        r.reset_history = true;
+        let res = renderer.render_view_offscreen(&mut gpu, &r, true).unwrap();
+        assert!(matches!(res, RequestViewResult::Queued(_)));
+        let sdr = renderer.view_sdr_texture(r.view_id).unwrap();
+        let rgba = gpu.readback_texture_rgba8_for_test(sdr).unwrap();
+        let center_luma = mean_luma_rect(&rgba, ext.width, 64, 64, 128, 128);
+        assert!(
+            center_luma > 8.0,
+            "diagnostic mode `{label}` produced blank center (luma={center_luma:.2})"
+        );
+        renders.push((*label, rgba));
+    }
+    // Every mode pair must produce distinct images.
+    for i in 0..renders.len() {
+        for j in (i + 1)..renders.len() {
+            let diff: u64 = renders[i]
+                .1
+                .iter()
+                .zip(renders[j].1.iter())
+                .map(|(&a, &b)| a.abs_diff(b) as u64)
+                .sum();
+            let mean_diff = diff as f64 / renders[i].1.len() as f64;
+            assert!(
+                mean_diff > 1.5,
+                "diagnostic modes `{}` and `{}` were unexpectedly identical (mean_diff={mean_diff:.3})",
+                renders[i].0,
+                renders[j].0
+            );
+        }
+    }
+
+    // 2. Verify localized tissue spot (raised dark mole) & 3D region highlight change center pixels.
+    let base_final_rgba = &renders[0].1;
+    let base_center_luma = mean_luma_rect(base_final_rgba, ext.width, 86, 86, 106, 106);
+
+    let mut spot_tissue = base_tissue;
+    spot_tissue.localized_spot_count = 1;
+    spot_tissue.localized_spots[0] = LocalizedTissueSpotDesc {
+        reference_pos: [0.0, 0.0, 0.22],
+        radius_m: 0.045,
+        surface_normal: [0.0, 0.0, 1.0],
+        aspect_ratio: 1.1,
+        pigment_density: 0.95,
+        pigment_warmth: 0.35,
+        elevation_m: 0.002,
+        border_softness: 0.25,
+        angle_rad: 0.2,
+        irregularity: 0.15,
+        selected_highlight: 0.0,
+        shape_seed: 3.0,
+    };
+    let mut spot_delta = SceneDelta3D::new(scene_id, 2);
+    spot_delta
+        .upsert_materials
+        .push((MaterialId(1), MaterialDesc::ComposableTissue(spot_tissue)));
+    renderer.apply_scene_delta(&mut gpu, &spot_delta).unwrap();
+
+    base_req.scene_revision = 2;
+    base_req.debug_mode = DebugViewMode::Final;
+    base_req.reset_history = true;
+    renderer
+        .render_view_offscreen(&mut gpu, &base_req, true)
+        .unwrap();
+    let spot_rgba = gpu
+        .readback_texture_rgba8_for_test(renderer.view_sdr_texture(ViewId(1)).unwrap())
+        .unwrap();
+    let spot_center_luma = mean_luma_rect(&spot_rgba, ext.width, 86, 86, 106, 106);
+    assert!(
+        spot_center_luma < base_center_luma - 12.0,
+        "localized pigmented mole must visibly darken center skin ({spot_center_luma:.2} vs base {base_center_luma:.2})"
+    );
+
+    let mut hl_tissue = base_tissue;
+    hl_tissue.region_highlight = TissueRegionHighlightDesc {
+        center_ref: [0.0, 0.0, 0.22],
+        half_extents_m: [0.08, 0.08, 0.08],
+        color_rgb: [0.20, 0.78, 1.0],
+        alpha: 0.85,
+        bilateral_mirror_x: false,
+    };
+    let mut hl_delta = SceneDelta3D::new(scene_id, 3);
+    hl_delta
+        .upsert_materials
+        .push((MaterialId(1), MaterialDesc::ComposableTissue(hl_tissue)));
+    renderer.apply_scene_delta(&mut gpu, &hl_delta).unwrap();
+
+    base_req.scene_revision = 3;
+    base_req.reset_history = true;
+    renderer
+        .render_view_offscreen(&mut gpu, &base_req, true)
+        .unwrap();
+    let hl_rgba = gpu
+        .readback_texture_rgba8_for_test(renderer.view_sdr_texture(ViewId(1)).unwrap())
+        .unwrap();
+    let mut center_diff = 0u64;
+    let mut center_bytes = 0u64;
+    for y in 76..116 {
+        for x in 76..116 {
+            let idx = ((y * ext.width + x) * 4) as usize;
+            for c in 0..3 {
+                center_diff += base_final_rgba[idx + c].abs_diff(hl_rgba[idx + c]) as u64;
+                center_bytes += 1;
+            }
+        }
+    }
+    let mean_center_diff = center_diff as f64 / center_bytes.max(1) as f64;
+    assert!(
+        mean_center_diff > 6.0,
+        "3D tissue region highlight must visibly tint the hovered/selected anatomical region (mean_center_diff={mean_center_diff:.2})"
     );
 
     renderer.shutdown(&mut gpu);

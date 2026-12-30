@@ -9,6 +9,10 @@
 /// [`TubularReliefNetworkDesc`].
 pub const MAX_TUBULAR_SEGMENTS: usize = 20;
 
+/// Maximum number of discrete localized surface spots (nevi, macules, local lesions/markers) in a
+/// [`ComposableTissueMaterialDesc`].
+pub const MAX_LOCALIZED_TISSUE_SPOTS: usize = 32;
+
 /// Rest-pose reference coordinate mapping and regional partition band for procedural tissue evaluation.
 ///
 /// Maps per-vertex `SurfaceAttributes::reference_pos` into canonical metric evaluation space via
@@ -312,6 +316,8 @@ pub struct TissueSurfaceFeaturesDesc {
     pub radial_landmark_enabled: bool,
     pub radial_landmark_pigment: f32,
     pub radial_landmark_radius_m: f32,
+    /// Optional explicit papilla radius in reference meters (`0.0` = automatic `0.26 * radial_landmark_radius_m`).
+    pub radial_landmark_papilla_radius_m: f32,
     /// Midline pit landmark `[y, z]` in reference meters (e.g. umbilicus).
     pub pit_landmark_yz: [f32; 2],
     pub scar_intensity: f32,
@@ -352,6 +358,7 @@ impl Default for TissueSurfaceFeaturesDesc {
             radial_landmark_enabled: false,
             radial_landmark_pigment: 0.0,
             radial_landmark_radius_m: 0.019,
+            radial_landmark_papilla_radius_m: 0.0,
             pit_landmark_yz: [0.0, 0.0],
             scar_intensity: 0.0,
             scar_start: [-0.019, 0.812, 0.108],
@@ -369,13 +376,141 @@ impl Default for TissueSurfaceFeaturesDesc {
     }
 }
 
+/// A discrete localized pigmented/raised surface feature anchored in canonical `reference_pos` space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalizedTissueSpotDesc {
+    /// Position in canonical `SurfaceAttributes::reference_pos` space (meters).
+    pub reference_pos: [f32; 3],
+    /// Radius along major axis in canonical meters (`<= 0.0` disables this slot).
+    pub radius_m: f32,
+    /// Current surface unit normal at the anchor (used to prevent bleed across thin sheets;
+    /// `[0.0, 0.0, 0.0]` disables normal gating).
+    pub surface_normal: [f32; 3],
+    /// Aspect ratio (`1.0` = circular, `> 1.0` = elliptical elongation).
+    pub aspect_ratio: f32,
+    /// Pigment absorption density in `[0.0..1.0]` (`0.0` = faint tan, `1.0` = deep dark brown).
+    pub pigment_density: f32,
+    /// Pigment warmth in `[0.0..1.0]` (`0.0` = cool sepia, `1.0` = warm reddish-brown).
+    pub pigment_warmth: f32,
+    /// Physical dome elevation above the skin surface in meters (`0.0` = flat macule, up to `0.003` = raised papule).
+    pub elevation_m: f32,
+    /// Edge feathering softness in `[0.05..1.0]`.
+    pub border_softness: f32,
+    /// In-plane orientation angle in radians for elliptical spots.
+    pub angle_rad: f32,
+    /// Organic border irregularity amplitude in `[0.0..1.0]`.
+    pub irregularity: f32,
+    /// Interactive viewport selection highlight intensity in `[0.0..1.0]` (0 = none, 1 = selected).
+    pub selected_highlight: f32,
+    /// Deterministic shape noise seed.
+    pub shape_seed: f32,
+}
+
+impl Default for LocalizedTissueSpotDesc {
+    fn default() -> Self {
+        Self {
+            reference_pos: [0.0, 0.0, 0.0],
+            radius_m: 0.0,
+            surface_normal: [0.0, 0.0, 0.0],
+            aspect_ratio: 1.0,
+            pigment_density: 0.65,
+            pigment_warmth: 0.35,
+            elevation_m: 0.0,
+            border_softness: 0.30,
+            angle_rad: 0.0,
+            irregularity: 0.18,
+            selected_highlight: 0.0,
+            shape_seed: 1.0,
+        }
+    }
+}
+
+/// Interactive 3D ellipsoidal surface region highlight evaluated in canonical `reference_pos` space
+/// (zero mesh rebuild or solver evaluation on viewport hover/selection).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TissueRegionHighlightDesc {
+    /// Center in canonical `SurfaceAttributes::reference_pos` space (meters).
+    pub center_ref: [f32; 3],
+    /// Ellipsoid semi-axes `(rx, ry, rz)` in canonical meters (`<= 0.0` disables highlight).
+    pub half_extents_m: [f32; 3],
+    /// Highlight RGB color (linear).
+    pub color_rgb: [f32; 3],
+    /// Highlight opacity/intensity in `[0.0..1.0]` (`0.0` = inactive).
+    pub alpha: f32,
+    /// Mirror highlight symmetrically across `reference_pos.x == 0` for bilateral regions.
+    pub bilateral_mirror_x: bool,
+}
+
+impl Default for TissueRegionHighlightDesc {
+    fn default() -> Self {
+        Self {
+            center_ref: [0.0, 0.0, 0.0],
+            half_extents_m: [0.0, 0.0, 0.0],
+            color_rgb: [0.22, 0.72, 1.0],
+            alpha: 0.0,
+            bilateral_mirror_x: false,
+        }
+    }
+}
+
+impl TissueRegionHighlightDesc {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.alpha > 1e-3
+            && self.half_extents_m[0] > 1e-4
+            && self.half_extents_m[1] > 1e-4
+            && self.half_extents_m[2] > 1e-4
+    }
+}
+
 /// Composable multi-layer biological tissue material (`Copy`, zero heap allocation).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComposableTissueMaterialDesc {
     pub reference_space: ReferenceSpaceDesc,
     pub chromophores: ChromophoreLayerDesc,
     pub tubular_network: TubularReliefNetworkDesc,
     pub surface: TissueSurfaceFeaturesDesc,
+    pub localized_spots: [LocalizedTissueSpotDesc; MAX_LOCALIZED_TISSUE_SPOTS],
+    pub localized_spot_count: u8,
+    pub region_highlight: TissueRegionHighlightDesc,
+}
+
+impl Default for ComposableTissueMaterialDesc {
+    fn default() -> Self {
+        Self {
+            reference_space: ReferenceSpaceDesc::default(),
+            chromophores: ChromophoreLayerDesc::default(),
+            tubular_network: TubularReliefNetworkDesc::default(),
+            surface: TissueSurfaceFeaturesDesc::default(),
+            localized_spots: [LocalizedTissueSpotDesc::default(); MAX_LOCALIZED_TISSUE_SPOTS],
+            localized_spot_count: 0,
+            region_highlight: TissueRegionHighlightDesc::default(),
+        }
+    }
+}
+
+impl ComposableTissueMaterialDesc {
+    #[inline]
+    pub fn active_localized_spots(&self) -> &[LocalizedTissueSpotDesc] {
+        let count = (self.localized_spot_count as usize).min(MAX_LOCALIZED_TISSUE_SPOTS);
+        &self.localized_spots[..count]
+    }
+
+    #[inline]
+    pub fn has_localized_spots_or_highlight(&self) -> bool {
+        self.region_highlight.is_active()
+            || self
+                .active_localized_spots()
+                .iter()
+                .any(|s| s.radius_m > 1e-5)
+    }
+
+    #[inline]
+    pub fn has_elevated_localized_spots(&self) -> bool {
+        self.active_localized_spots()
+            .iter()
+            .any(|s| s.radius_m > 1e-5 && s.elevation_m > 1e-5)
+    }
 }
 
 /// Per-zone (primary/left or secondary/right) iris stroma, pigment, aperture, and substrate parameters

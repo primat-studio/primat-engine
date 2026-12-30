@@ -434,6 +434,12 @@ R3D_INLINE float4 evaluate_post_tonemap_shared(
         return float4(clamp(heat, float3(0.0f), float3(1.0f)), out_alpha);
     }
 
+    if (debug_mode == kDebugViewXRay) {
+        float3 x_hdr = max(hdr, float3(0.0f));
+        float3 x_mapped = x_hdr / (float3(1.0f) + x_hdr * 0.85f);
+        return float4(clamp(x_mapped, float3(0.0f), float3(1.0f)), out_alpha);
+    }
+
     bool is_non_hdr_debug = (debug_mode == kDebugViewAlbedo)
         || (debug_mode == kDebugViewWorldNormal)
         || (debug_mode == kDebugViewRoughnessMetallic)
@@ -445,7 +451,9 @@ R3D_INLINE float4 evaluate_post_tonemap_shared(
         || (debug_mode == kDebugViewFiberFlatUnlit)
         || (debug_mode == kDebugViewFiberCoverage)
         || (debug_mode == kDebugViewFiberStrandId)
-        || (debug_mode == kDebugViewLinearDepth);
+        || (debug_mode == kDebugViewLinearDepth)
+        || (debug_mode == kDebugViewWireframe)
+        || (debug_mode == kDebugViewPointCloud);
     if (is_non_hdr_debug) {
         return float4(clamp(hdr, float3(0.0f), float3(1.0f)), out_alpha);
     }

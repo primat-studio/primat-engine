@@ -225,10 +225,13 @@ impl MeshCache {
             IndexData::U16(_) => MeshIndexType::U16,
             IndexData::U32(_) => MeshIndexType::U32,
         };
-        let index_bytes: Vec<u8> = match &create.indices {
+        let mut index_bytes: Vec<u8> = match &create.indices {
             IndexData::U16(v) => bytemuck::cast_slice(v).to_vec(),
             IndexData::U32(v) => bytemuck::cast_slice(v).to_vec(),
         };
+        if index_bytes.len() % 4 != 0 {
+            index_bytes.resize(index_bytes.len().next_multiple_of(4), 0);
+        }
         let bounds = create.effective_bounds();
 
         let vb_usage = BufferUsage::VERTEX
@@ -314,7 +317,7 @@ impl MeshCache {
         };
         let ib = match gpu.create_buffer_private(
             index_bytes.len(),
-            BufferUsage::INDEX | BufferUsage::TRANSFER_DST,
+            BufferUsage::INDEX | BufferUsage::STORAGE | BufferUsage::TRANSFER_DST,
         ) {
             Ok(id) => id,
             Err(err) => {

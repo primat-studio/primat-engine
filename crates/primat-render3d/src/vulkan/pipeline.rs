@@ -77,6 +77,13 @@ pub enum AuxPassKind {
     SkinMask { disp: bool },
     OverdrawMain { disp: bool },
     OverdrawFiber,
+    XRayMain { disp: bool },
+    XRayFiber,
+    WireframeMain { disp: bool },
+    PointCloudDepth { disp: bool },
+    PointsMain { disp: bool },
+    ClayMain { sample_count: u32, disp: bool },
+    ClayFiber { sample_count: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -161,6 +168,13 @@ struct ShaderModules {
     forward_chamber_fs: vk::ShaderModule,
     forward_mineralized_fs: vk::ShaderModule,
     forward_overdraw_fs: vk::ShaderModule,
+    forward_clay_fs: vk::ShaderModule,
+    forward_xray_fs: vk::ShaderModule,
+    forward_wireframe_vs: vk::ShaderModule,
+    forward_wireframe_fs: vk::ShaderModule,
+    forward_pointcloud_depth_fs: vk::ShaderModule,
+    forward_points_vs: vk::ShaderModule,
+    forward_points_fs: vk::ShaderModule,
     skin_mask_fs: vk::ShaderModule,
     skybox_vs: vk::ShaderModule,
     skybox_fs: vk::ShaderModule,
@@ -169,7 +183,7 @@ struct ShaderModules {
 }
 
 impl ShaderModules {
-    fn all(&self) -> [vk::ShaderModule; 32] {
+    fn all(&self) -> [vk::ShaderModule; 39] {
         [
             self.shadow_opaque_vs,
             self.shadow_masked_vs,
@@ -198,6 +212,13 @@ impl ShaderModules {
             self.forward_chamber_fs,
             self.forward_mineralized_fs,
             self.forward_overdraw_fs,
+            self.forward_clay_fs,
+            self.forward_xray_fs,
+            self.forward_wireframe_vs,
+            self.forward_wireframe_fs,
+            self.forward_pointcloud_depth_fs,
+            self.forward_points_vs,
+            self.forward_points_fs,
             self.skin_mask_fs,
             self.skybox_vs,
             self.skybox_fs,
@@ -288,6 +309,16 @@ impl VulkanPipelines {
                 .load_spirv_module(include_spv!("forward_mineralized_wet_frag.spv"))?,
             forward_overdraw_fs: gpu
                 .load_spirv_module(include_spv!("forward_overdraw_frag.spv"))?,
+            forward_clay_fs: gpu.load_spirv_module(include_spv!("forward_clay_frag.spv"))?,
+            forward_xray_fs: gpu.load_spirv_module(include_spv!("forward_xray_frag.spv"))?,
+            forward_wireframe_vs: gpu
+                .load_spirv_module(include_spv!("forward_wireframe_vert.spv"))?,
+            forward_wireframe_fs: gpu
+                .load_spirv_module(include_spv!("forward_wireframe_frag.spv"))?,
+            forward_pointcloud_depth_fs: gpu
+                .load_spirv_module(include_spv!("forward_pointcloud_depth_frag.spv"))?,
+            forward_points_vs: gpu.load_spirv_module(include_spv!("forward_points_vert.spv"))?,
+            forward_points_fs: gpu.load_spirv_module(include_spv!("forward_points_frag.spv"))?,
             skin_mask_fs: gpu.load_spirv_module(include_spv!("skin_mask_frag.spv"))?,
             skybox_vs: gpu.load_spirv_module(include_spv!("skybox_vert.spv"))?,
             skybox_fs: gpu.load_spirv_module(include_spv!("skybox_frag.spv"))?,
@@ -491,7 +522,7 @@ impl VulkanPipelines {
             }
         }
 
-        // Overdraw or Forward/Transparent PSOs
+        // Overdraw, X-Ray, Wireframe, PointCloud, Clay or Forward/Transparent PSOs
         if plan.run_overdraw {
             for item in plan.opaque_draws.iter().chain(plan.transparent_draws.iter()) {
                 self.ensure_aux_pso(AuxPsoKey {
@@ -504,6 +535,68 @@ impl VulkanPipelines {
             for item in &plan.masked_fiber_draws {
                 self.ensure_aux_pso(AuxPsoKey {
                     kind: AuxPassKind::OverdrawFiber,
+                    cull: RasterCullKey::fiber(item),
+                })?;
+            }
+        } else if plan.run_xray {
+            for item in plan.opaque_draws.iter().chain(plan.transparent_draws.iter()) {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::XRayMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                })?;
+            }
+            for item in &plan.masked_fiber_draws {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::XRayFiber,
+                    cull: RasterCullKey::fiber(item),
+                })?;
+            }
+        } else if plan.run_wireframe {
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::WireframeMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                })?;
+            }
+        } else if plan.run_point_cloud {
+            for item in &plan.opaque_draws {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::PointCloudDepth {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                })?;
+            }
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::PointsMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey {
+                        double_sided: true,
+                        mirrored_winding: false,
+                    },
+                })?;
+            }
+        } else if plan.run_clay {
+            for item in &plan.opaque_draws {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::ClayMain {
+                        sample_count: active_samples,
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                })?;
+            }
+            for item in &plan.masked_fiber_draws {
+                self.ensure_aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::ClayFiber {
+                        sample_count: active_samples,
+                    },
                     cull: RasterCullKey::fiber(item),
                 })?;
             }
@@ -816,6 +909,111 @@ impl VulkanPipelines {
                 false,
                 false,
                 false,
+                key.cull,
+            )?,
+            AuxPassKind::XRayMain { disp } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_main_vs,
+                Some(self.modules.forward_xray_fs),
+                if disp { disp_bit } else { 0 },
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                1,
+                BlendMode::Additive,
+                false,
+                false,
+                false,
+                key.cull,
+            )?,
+            AuxPassKind::XRayFiber => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_fiber_vs,
+                Some(self.modules.forward_xray_fs),
+                0,
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                1,
+                BlendMode::Additive,
+                false,
+                false,
+                false,
+                key.cull,
+            )?,
+            AuxPassKind::WireframeMain { disp } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_wireframe_vs,
+                Some(self.modules.forward_wireframe_fs),
+                if disp { disp_bit } else { 0 },
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                1,
+                BlendMode::Opaque,
+                false,
+                true,
+                true,
+                key.cull,
+            )?,
+            AuxPassKind::PointCloudDepth { disp } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_main_vs,
+                Some(self.modules.forward_pointcloud_depth_fs),
+                if disp { disp_bit } else { 0 },
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                1,
+                BlendMode::Opaque,
+                false,
+                true,
+                true,
+                key.cull,
+            )?,
+            AuxPassKind::PointsMain { disp } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_points_vs,
+                Some(self.modules.forward_points_fs),
+                if disp { disp_bit } else { 0 },
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                1,
+                BlendMode::Opaque,
+                false,
+                true,
+                false,
+                key.cull,
+            )?,
+            AuxPassKind::ClayMain { sample_count, disp } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_main_vs,
+                Some(self.modules.forward_clay_fs),
+                if disp { disp_bit } else { 0 },
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                sample_count,
+                BlendMode::Opaque,
+                false,
+                true,
+                true,
+                key.cull,
+            )?,
+            AuxPassKind::ClayFiber { sample_count } => build_graphics_pso(
+                &self.device,
+                self.scene_layout,
+                self.modules.forward_fiber_vs,
+                Some(self.modules.forward_clay_fs),
+                0,
+                &[vk::Format::R16G16B16A16_SFLOAT],
+                Some(vk::Format::D32_SFLOAT),
+                sample_count,
+                BlendMode::Opaque,
+                false,
+                true,
+                true,
                 key.cull,
             )?,
         };

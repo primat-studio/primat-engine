@@ -14,7 +14,7 @@ use crate::abi::{
     FRAME_FLAG_HAS_CONTACT_SHADOWS, FRAME_FLAG_HAS_SCREEN_AO, FRAME_FLAG_HAS_SCREEN_SSS,
     FRAME_FLAG_HAS_SSR, FRAME_FLAG_HAS_TAA, FRAME_FLAG_MSAA_ACTIVE, FRAME_FLAG_MSAA4X,
     FrameUniforms, MAT_CLASS_FIBER, PART_FLAG_ALPHA_MASKED, PART_FLAG_ALPHA_TO_COVERAGE,
-    PART_FLAG_MIRRORED_WINDING, PART_FLAG_RECEIVE_SSR, PART_FLAG_SCREEN_SSS,
+    PART_FLAG_INDEX_U16, PART_FLAG_MIRRORED_WINDING, PART_FLAG_RECEIVE_SSR, PART_FLAG_SCREEN_SSS,
     PART_FLAG_TRANSPARENT, POST_FLAG_BLOOM, POST_FLAG_CAS, POST_FLAG_DITHER, POST_FLAG_DOF,
     POST_FLAG_GAMUT_MAPPING, POST_FLAG_LUMINANCE_SCALING, POST_FLAG_SPATIAL_AA,
     POST_FLAG_VIGNETTE, PartUniforms, debug_view_mode_to_gpu,
@@ -24,7 +24,7 @@ use crate::lights::{
     PackedSceneLights, cull_lights_for_part, orthographic_rh_reversed_z, pack_scene_lights,
     perspective_rh_reversed_z,
 };
-use crate::mesh_cache::MeshCache;
+use crate::mesh_cache::{MeshCache, MeshIndexType};
 use crate::quality::{
     effective_internal_extent, effective_msaa_samples, effective_shadow_map_size,
     gtao_slices_and_steps, requires_aux_prepass, requires_hiz_pyramid, requires_screen_ao_target,
@@ -148,6 +148,10 @@ pub struct FramePlan3d {
     pub run_bloom: bool,
     pub run_dof: bool,
     pub run_overdraw: bool,
+    pub run_wireframe: bool,
+    pub run_point_cloud: bool,
+    pub run_clay: bool,
+    pub run_xray: bool,
     pub split_transparent_pass: bool,
 
     pub packed_lights: PackedSceneLights,
@@ -184,13 +188,18 @@ impl FramePlan3d {
         let output_extent = req.extent_px;
         let internal_extent = effective_internal_extent(output_extent, &req.quality);
         let run_overdraw = req.debug_mode == DebugViewMode::Overdraw;
-        let msaa_samples = if run_overdraw {
+        let run_wireframe = req.debug_mode == DebugViewMode::Wireframe;
+        let run_point_cloud = req.debug_mode == DebugViewMode::PointCloud;
+        let run_clay = req.debug_mode == DebugViewMode::Clay;
+        let run_xray = req.debug_mode == DebugViewMode::XRay;
+        let is_special_diag = run_overdraw || run_wireframe || run_point_cloud || run_xray;
+        let msaa_samples = if is_special_diag {
             1
         } else {
             effective_msaa_samples(&req.quality, supports_msaa_4x)
         };
         let uses_taa = req.quality.uses_taa()
-            && !run_overdraw
+            && !is_special_diag
             && req.debug_mode != DebugViewMode::ScreenVelocity;
 
         let aspect = req.aspect_ratio();
@@ -299,10 +308,17 @@ impl FramePlan3d {
 
             let mut world_aabb = mesh.bounds.transform(p.world_transform);
             if let MaterialDesc::ComposableTissue(tm) = &mat_desc
-                && tm.tubular_network.has_vertex_displacement()
+                && (tm.tubular_network.has_vertex_displacement()
+                    || tm.has_elevated_localized_spots())
             {
+                let spot_pad = tm
+                    .active_localized_spots()
+                    .iter()
+                    .map(|s| s.elevation_m.max(0.0))
+                    .fold(0.0f32, f32::max);
                 let pad = tm.tubular_network.relief_extrusion_m.max(0.0)
-                    + tm.tubular_network.tendon_definition.max(0.0) * 0.001;
+                    + tm.tubular_network.tendon_definition.max(0.0) * 0.001
+                    + spot_pad;
                 world_aabb = world_aabb.expand(Vec3::splat(pad));
             }
 
@@ -324,6 +340,9 @@ impl FramePlan3d {
             }
             if transparent {
                 part_flags |= PART_FLAG_TRANSPARENT;
+            }
+            if mesh.index_type == MeshIndexType::U16 {
+                part_flags |= PART_FLAG_INDEX_U16;
             }
 
             let base_item = PlannedDrawItem {
@@ -473,18 +492,18 @@ impl FramePlan3d {
         let run_shadows = req.quality.shadow_mode != ShadowQualityMode::Off
             && shadow_map_size > 0
             && !packed_lights.shadow_jobs.is_empty()
-            && !run_overdraw;
-        let run_aux_prepass = !run_overdraw
-            && (requires_aux_prepass(&req.quality, has_skin_parts, msaa_samples)
+            && !is_special_diag;
+        let run_aux_prepass = !is_special_diag
+            && (requires_aux_prepass(&req.quality, has_skin_parts && is_final_view, msaa_samples)
                 || is_velocity_view
                 || is_ssr_conf_view);
         let (ao_slices, ao_steps, gtao_half_res) = gtao_slices_and_steps(req.quality.ao_mode);
-        let run_gtao = req.quality.ao_mode != AoQualityMode::Off && !run_overdraw;
-        let run_contact_shadows = req.quality.contact_shadows_enabled && !run_overdraw;
-        let run_hiz = !run_overdraw
+        let run_gtao = req.quality.ao_mode != AoQualityMode::Off && !is_special_diag;
+        let run_contact_shadows = req.quality.contact_shadows_enabled && !is_special_diag;
+        let run_hiz = !is_special_diag
             && ((requires_hiz_pyramid(&req.quality) && is_final_view) || is_ssr_conf_view);
         let run_ssr =
-            !run_overdraw && ((req.quality.ssr_enabled && is_final_view) || is_ssr_conf_view);
+            !is_special_diag && ((req.quality.ssr_enabled && is_final_view) || is_ssr_conf_view);
         let run_screen_sss =
             req.quality.sss_screen_space_enabled && has_skin_parts && is_final_view;
         let run_skin_mask = run_screen_sss;
@@ -493,7 +512,8 @@ impl FramePlan3d {
             req.quality.bloom_enabled && req.quality.bloom_strength > 0.0005 && is_final_view;
         let run_dof =
             req.quality.dof_enabled && req.quality.dof_coc_scale > 0.001 && is_final_view;
-        let split_transparent_pass = !run_overdraw
+        let split_transparent_pass = !is_special_diag
+            && !run_clay
             && (!transparent_draws.is_empty() || !fiber_fringe_draws.is_empty())
             && (run_ssr || run_screen_sss)
             && !is_ssr_conf_view;
@@ -719,6 +739,10 @@ impl FramePlan3d {
             run_bloom,
             run_dof,
             run_overdraw,
+            run_wireframe,
+            run_point_cloud,
+            run_clay,
+            run_xray,
             split_transparent_pass,
             packed_lights,
             light_indices,

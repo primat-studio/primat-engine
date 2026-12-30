@@ -10,9 +10,10 @@ pub mod standard;
 pub mod surface;
 
 pub use compositional::{
-    ChromophoreLayerDesc, ComposableTissueMaterialDesc, MAX_TUBULAR_SEGMENTS,
-    MineralizedWetSurfaceMaterialDesc, OpticalIrisZoneDesc, ReferenceSpaceDesc,
-    RefractiveChamberMaterialDesc, TissueSurfaceFeaturesDesc, TubularReliefNetworkDesc,
+    ChromophoreLayerDesc, ComposableTissueMaterialDesc, LocalizedTissueSpotDesc,
+    MAX_LOCALIZED_TISSUE_SPOTS, MAX_TUBULAR_SEGMENTS, MineralizedWetSurfaceMaterialDesc,
+    OpticalIrisZoneDesc, ReferenceSpaceDesc, RefractiveChamberMaterialDesc,
+    TissueRegionHighlightDesc, TissueSurfaceFeaturesDesc, TubularReliefNetworkDesc,
     TubularSegmentDesc, TubularSegmentInvariants, TubularSegmentKind,
 };
 pub use standard::{FiberMaterialDesc, StandardMaterialDesc, UnlitMaterialDesc};
@@ -56,6 +57,7 @@ pub struct MaterialSpecializationFlags {
     pub has_orm_tex: bool,
     pub has_emissive_tex: bool,
     pub alpha_masked: bool,
+    pub has_localized_spots: bool,
 }
 
 impl MaterialSpecializationFlags {
@@ -76,6 +78,7 @@ impl MaterialSpecializationFlags {
             | ((self.has_orm_tex as u32) << 11)
             | ((self.has_emissive_tex as u32) << 12)
             | ((self.alpha_masked as u32) << 13)
+            | ((self.has_localized_spots as u32) << 14)
     }
 
     /// Reconstructs specialization flags from a packed 32-bit mask produced by [`Self::to_bits`].
@@ -96,6 +99,7 @@ impl MaterialSpecializationFlags {
             has_orm_tex: (bits & (1 << 11)) != 0,
             has_emissive_tex: (bits & (1 << 12)) != 0,
             alpha_masked: (bits & (1 << 13)) != 0,
+            has_localized_spots: (bits & (1 << 14)) != 0,
         }
     }
 }
@@ -257,7 +261,9 @@ impl MaterialDesc {
                 ..Default::default()
             },
             Self::ComposableTissue(m) => {
-                let has_vertex_displacement = m.tubular_network.has_vertex_displacement();
+                let has_localized_spots = m.has_localized_spots_or_highlight();
+                let has_vertex_displacement = m.tubular_network.has_vertex_displacement()
+                    || m.has_elevated_localized_spots();
                 let has_tubular_relief = m.tubular_network.has_active_relief()
                     || m.chromophores.genetic_vascularity > 0.01;
                 let has_scar = m.surface.scar_intensity > 0.005;
@@ -275,7 +281,8 @@ impl MaterialDesc {
                         || has_tubular_relief
                         || has_mucosal_zone
                         || m.surface.radial_landmark_enabled
-                        || m.surface.keratin_plate_enabled);
+                        || m.surface.keratin_plate_enabled
+                        || has_localized_spots);
                 let has_clearcoat = m.surface.sebum_coat > 1e-3
                     || has_mucosal_zone
                     || m.surface.keratin_plate_enabled
@@ -293,6 +300,7 @@ impl MaterialDesc {
                     has_subsurface,
                     has_mucosal_zone,
                     alpha_masked,
+                    has_localized_spots,
                     ..Default::default()
                 }
             }

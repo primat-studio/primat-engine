@@ -9,12 +9,13 @@ use primat_gpu::metal_sys::objc2_metal::{
 use primat_gpu::{BufferId, FrameTransaction, GpuError, MetalGpu, TextureId, TextureUsage};
 
 use crate::abi::{
-    FrameUniforms, MAT_CLASS_STANDARD, MAT_CLASS_UNLIT, PartUniforms, R3D_FB_FRAME,
-    R3D_FB_LIGHT_INDICES, R3D_FB_LIGHTS, R3D_FB_MATERIALS, R3D_FB_PART, R3D_FB_SHADOWS,
-    R3D_FS_LINEAR_CLAMP, R3D_FS_LINEAR_REPEAT, R3D_FS_SHADOW_CMP, R3D_FT_ALBEDO_TEX,
-    R3D_FT_DFG_LUT, R3D_FT_EMISSIVE_TEX, R3D_FT_IBL_CUBE, R3D_FT_NORMAL_TEX, R3D_FT_ORM_TEX,
-    R3D_FT_SCREEN_AO, R3D_FT_SHADOW_MAPS, R3D_FT_SSS_LUT, R3D_VB_AUX, R3D_VB_BASE, R3D_VB_FRAME,
-    R3D_VB_PART, R3D_VB_TISSUE_MATERIALS,
+    FC_HAS_VERTEX_DISPLACEMENT, FrameUniforms, MAT_CLASS_FIBER, MAT_CLASS_STANDARD,
+    MAT_CLASS_UNLIT, PartUniforms, R3D_FB_FRAME, R3D_FB_LIGHT_INDICES, R3D_FB_LIGHTS,
+    R3D_FB_MATERIALS, R3D_FB_PART, R3D_FB_SHADOWS, R3D_FS_LINEAR_CLAMP, R3D_FS_LINEAR_REPEAT,
+    R3D_FS_SHADOW_CMP, R3D_FT_ALBEDO_TEX, R3D_FT_DFG_LUT, R3D_FT_EMISSIVE_TEX, R3D_FT_IBL_CUBE,
+    R3D_FT_NORMAL_TEX, R3D_FT_ORM_TEX, R3D_FT_SCREEN_AO, R3D_FT_SHADOW_MAPS, R3D_FT_SSS_LUT,
+    R3D_VB_AUX, R3D_VB_BASE, R3D_VB_FRAME, R3D_VB_PART, R3D_VB_PREV_BASE,
+    R3D_VB_TISSUE_MATERIALS,
 };
 use crate::environment::EnvironmentAssets;
 use crate::mesh_cache::MeshCache;
@@ -60,6 +61,12 @@ pub fn encode_forward_pass(
     let main_depth_mtl = gpu.mtl_texture(targets.main_depth)?;
     let eff_clear = if plan.run_overdraw {
         [0.0, 0.0, 0.0, 0.0]
+    } else if plan.run_xray {
+        [0.010, 0.014, 0.022, 1.0]
+    } else if plan.run_wireframe {
+        [0.018, 0.022, 0.030, 1.0]
+    } else if plan.run_point_cloud {
+        [0.016, 0.020, 0.028, 1.0]
     } else {
         clear_color
     };
@@ -174,6 +181,193 @@ pub fn encode_forward_pass(
                 )?;
                 draw_calls += dc;
                 triangles += tris;
+            }
+            return Ok(());
+        }
+
+        if plan.run_xray {
+            enc.setDepthStencilState(Some(&pipelines.depth_disabled));
+            for item in plan.opaque_draws.iter().chain(plan.transparent_draws.iter()) {
+                let pso = pipelines.xray_main_pso(item.spec_bits);
+                let (dc, tris) = encode_single_forward_draw(
+                    gpu,
+                    &enc,
+                    pso,
+                    bufs.standard_mats,
+                    dummy_aux_mtl,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            for item in &plan.masked_fiber_draws {
+                let (dc, tris) = encode_single_forward_draw(
+                    gpu,
+                    &enc,
+                    &pipelines.xray_fiber,
+                    bufs.fiber_mats,
+                    dummy_aux_mtl,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            return Ok(());
+        }
+
+        if plan.run_wireframe {
+            enc.setDepthStencilState(Some(&pipelines.depth_write_ge));
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                let Some(mesh) = meshes.get(item.mesh_id) else {
+                    continue;
+                };
+                if mesh.index_count == 0 {
+                    continue;
+                }
+                let base_mtl = gpu.mtl_buffer(mesh.base_vb)?;
+                let aux_mtl = match mesh.aux_vb {
+                    Some(id) => gpu.mtl_buffer(id)?,
+                    None => dummy_aux_mtl,
+                };
+                let ib_mtl = gpu.mtl_buffer(mesh.ib)?;
+                let pso = pipelines.wireframe_main_pso(item.spec_bits);
+                enc.setRenderPipelineState(pso);
+                set_cull_and_winding(&enc, item.double_sided, item.mirrored_winding);
+                unsafe {
+                    enc.setVertexBuffer_offset_atIndex(Some(base_mtl), 0, R3D_VB_BASE);
+                    enc.setVertexBuffer_offset_atIndex(Some(aux_mtl), 0, R3D_VB_AUX);
+                    enc.setVertexBuffer_offset_atIndex(Some(ib_mtl), 0, R3D_VB_PREV_BASE);
+                    enc.setVertexBytes_length_atIndex(
+                        bytes_ptr(&item.uniforms),
+                        std::mem::size_of::<PartUniforms>(),
+                        R3D_VB_PART,
+                    );
+                    enc.setFragmentBytes_length_atIndex(
+                        bytes_ptr(&item.uniforms),
+                        std::mem::size_of::<PartUniforms>(),
+                        R3D_FB_PART,
+                    );
+                    enc.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Triangle,
+                        0,
+                        mesh.index_count as usize,
+                    );
+                }
+                draw_calls += 1;
+                triangles += mesh.triangle_count();
+            }
+            return Ok(());
+        }
+
+        if plan.run_point_cloud {
+            enc.setDepthStencilState(Some(&pipelines.depth_write_ge));
+            for item in &plan.opaque_draws {
+                let pso = pipelines.pointcloud_depth_pso(item.spec_bits);
+                let (dc, tris) = encode_single_forward_draw(
+                    gpu,
+                    &enc,
+                    pso,
+                    bufs.standard_mats,
+                    dummy_aux_mtl,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            enc.setDepthStencilState(Some(&pipelines.depth_read_ge));
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                let Some(mesh) = meshes.get(item.mesh_id) else {
+                    continue;
+                };
+                let pt_count = if item.material_class == MAT_CLASS_FIBER {
+                    mesh.vertex_count / 2
+                } else {
+                    mesh.vertex_count
+                };
+                if pt_count == 0 {
+                    continue;
+                }
+                let base_mtl = gpu.mtl_buffer(mesh.base_vb)?;
+                let aux_mtl = match mesh.aux_vb {
+                    Some(id) => gpu.mtl_buffer(id)?,
+                    None => dummy_aux_mtl,
+                };
+                let pso = pipelines.points_main_pso(item.spec_bits);
+                enc.setRenderPipelineState(pso);
+                enc.setCullMode(MTLCullMode::None);
+                unsafe {
+                    enc.setVertexBuffer_offset_atIndex(Some(base_mtl), 0, R3D_VB_BASE);
+                    enc.setVertexBuffer_offset_atIndex(Some(aux_mtl), 0, R3D_VB_AUX);
+                    enc.setVertexBytes_length_atIndex(
+                        bytes_ptr(&item.uniforms),
+                        std::mem::size_of::<PartUniforms>(),
+                        R3D_VB_PART,
+                    );
+                    enc.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Triangle,
+                        0,
+                        (pt_count as usize) * 6,
+                    );
+                }
+                draw_calls += 1;
+                triangles += (pt_count as u64) * 2;
+            }
+            return Ok(());
+        }
+
+        if plan.run_clay {
+            enc.setDepthStencilState(Some(&pipelines.depth_write_ge));
+            for item in &plan.opaque_draws {
+                let disp_idx =
+                    usize::from((item.spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
+                let pso = &fixed_set.clay_main[disp_idx];
+                let (dc, tris) = encode_single_forward_draw(
+                    gpu,
+                    &enc,
+                    pso,
+                    bufs.standard_mats,
+                    dummy_aux_mtl,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            for item in &plan.masked_fiber_draws {
+                let (dc, tris) = encode_single_forward_draw(
+                    gpu,
+                    &enc,
+                    &fixed_set.clay_fiber,
+                    bufs.fiber_mats,
+                    dummy_aux_mtl,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            if draw_skybox {
+                enc.setRenderPipelineState(&fixed_set.skybox);
+                enc.setDepthStencilState(Some(&pipelines.depth_read_ge));
+                enc.setCullMode(MTLCullMode::None);
+                unsafe {
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
+                draw_calls += 1;
+                triangles += 1;
             }
             return Ok(());
         }

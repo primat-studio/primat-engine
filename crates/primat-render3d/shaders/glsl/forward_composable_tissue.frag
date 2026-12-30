@@ -43,6 +43,9 @@ void main() {
         ev.world_micro_n, V, saux.diffuse_normal, ev.lit_albedo, ev.f0, 0.0, ev.aa_rough,
         combined_ao, ev.sebum_cc, ev.sebum_cc_rough, dfg, energy_comp
     );
+    // Stage 8B: Rough-surface corneocyte & vellus grazing Fresnel micro-occlusion on IBL specular
+    float ibl_nov = clamp(dot(ev.world_micro_n, V), 0.0, 1.0);
+    ibl.specular *= mix(ev.f90, 1.0, pow(ibl_nov, 0.65));
 
     float pre_exposure = u_frame.env_params.z;
     bool recv_shadows = (u_part.material_index_flags.w != 0u);
@@ -78,19 +81,23 @@ void main() {
         float NoV = max(dot(ev.world_micro_n, V), 1e-4);
         vec3 H = safe_norm3(V + ls.L, ev.world_micro_n);
         float LoH = clamp(dot(ls.L, H), 0.0, 1.0);
-        vec3 F = F_Schlick(LoH, ev.f0, 1.0);
+        vec3 F = F_Schlick(LoH, ev.f0, ev.f90);
 
         float coat_atten = 1.0;
         if (kSpecHasClearcoat && ev.sebum_cc > 1e-3 && ndotl_macro > 1e-5) {
-            vec3 H_s = safe_norm3(V + ls.L, ev.smooth_n);
-            float NoH_s = clamp(dot(ev.smooth_n, H_s), 0.0, 1.0);
-            float LoH_s = clamp(dot(ls.L, H_s), 0.0, 1.0);
-            float cc_alpha = perceptual_to_alpha(ev.sebum_cc_rough);
-            float Dc = D_GGX(NoH_s, cc_alpha);
-            float Vc = V_Kelemen(LoH_s);
-            float Fc = F_Schlick_scalar(LoH_s, 0.038, 1.0) * ev.sebum_cc;
-            coat_atten = 1.0 - Fc;
-            direct_specular += vec3(Dc * Vc * Fc) * (lit_illum * max(ndotl_macro, 0.0));
+            float ndotl_coat = max(dot(ev.coat_n, ls.L), 0.0);
+            if (ndotl_coat > 1e-5) {
+                float NoV_c = max(dot(ev.coat_n, V), 1e-4);
+                vec3 H_c = safe_norm3(V + ls.L, ev.coat_n);
+                float NoH_c = clamp(dot(ev.coat_n, H_c), 0.0, 1.0);
+                float LoH_c = clamp(dot(ls.L, H_c), 0.0, 1.0);
+                float cc_alpha = perceptual_to_alpha(ev.sebum_cc_rough);
+                float Dc = D_GGX(NoH_c, cc_alpha);
+                float Vc = V_SmithGGXCorrelated(NoV_c, ndotl_coat, cc_alpha);
+                float Fc = F_Schlick_scalar(LoH_c, ev.coat_f0, ev.coat_f90) * ev.sebum_cc;
+                coat_atten = 1.0 - Fc;
+                direct_specular += vec3(Dc * Vc * Fc) * (lit_illum * ndotl_coat);
+            }
         }
 
         vec3 eff_ndotl = vec3(ndotl_micro);

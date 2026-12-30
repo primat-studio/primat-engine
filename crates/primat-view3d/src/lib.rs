@@ -15,11 +15,12 @@ pub mod view;
 pub use material::{
     AreaCatchlightDesc, ChromophoreLayerDesc, ComposableTissueMaterialDesc,
     DielectricShellMaterialDesc, FiberMaterialDesc, LayeredSurfaceMaterialDesc,
-    MAX_TUBULAR_SEGMENTS, MaterialAlphaMode, MaterialDesc, MaterialSpecializationFlags,
-    MineralizedWetSurfaceMaterialDesc, OpticalIrisZoneDesc, ReferenceSpaceDesc,
-    RefractiveChamberMaterialDesc, StandardMaterialDesc, TissueSurfaceFeaturesDesc,
-    TubularReliefNetworkDesc, TubularSegmentDesc, TubularSegmentInvariants, TubularSegmentKind,
-    UnlitMaterialDesc, WetSurfaceMaterialDesc,
+    LocalizedTissueSpotDesc, MAX_LOCALIZED_TISSUE_SPOTS, MAX_TUBULAR_SEGMENTS, MaterialAlphaMode,
+    MaterialDesc, MaterialSpecializationFlags, MineralizedWetSurfaceMaterialDesc,
+    OpticalIrisZoneDesc, ReferenceSpaceDesc, RefractiveChamberMaterialDesc, StandardMaterialDesc,
+    TissueRegionHighlightDesc, TissueSurfaceFeaturesDesc, TubularReliefNetworkDesc,
+    TubularSegmentDesc, TubularSegmentInvariants, TubularSegmentKind, UnlitMaterialDesc,
+    WetSurfaceMaterialDesc,
 };
 pub use primat_gpu::ProfilingLevel;
 pub use producer::{CompletionEvent, Renderer3dContract, ViewportRenderer3d};

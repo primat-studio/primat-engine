@@ -642,7 +642,11 @@ impl Renderer3d {
             )?;
         }
 
-        let draw_skybox = scene_mut.environment.skybox != SkyboxMode::Disabled && !plan.run_overdraw;
+        let draw_skybox = scene_mut.environment.skybox != SkyboxMode::Disabled
+            && !plan.run_overdraw
+            && !plan.run_xray
+            && !plan.run_wireframe
+            && !plan.run_point_cloud;
         let (fd, ft) = encode_forward_pass(
             gpu,
             tx,

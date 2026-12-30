@@ -276,6 +276,115 @@ R3D_INLINE float eval_dendritic_tributaries(
         }                                                                                                              \
     } while (false)
 
+R3D_INLINE float eval_localized_spot_vertex_disp(GpuLocalizedTissueSpot sp, float3 raw_ref) {
+    float r = sp.pos_radius.w;
+    float elev = sp.pigment_elev.z;
+    if (r <= 1e-5f || elev <= 1e-5f) {
+        return 0.0f;
+    }
+    float3 d = raw_ref - sp.pos_radius.xyz;
+    float r_max = r * max(sp.normal_aspect.w, 1.0f) * 1.45f;
+    float d2 = dot(d, d);
+    if (d2 >= r_max * r_max) {
+        return 0.0f;
+    }
+    float ang = sp.shape_sel.x;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 rot_xy = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+    float3 d_aniso = float3(rot_xy.x, rot_xy.y * sp.normal_aspect.w, d.z);
+    float rn = length(d_aniso) / r;
+    float dome = clamp(1.0f - rn * rn, 0.0f, 1.0f);
+    return elev * dome * dome;
+}
+
+R3D_INLINE void eval_localized_spot_fragment_step(
+    GpuLocalizedTissueSpot sp,
+    float3                 raw_ref,
+    float3                 smooth_n,
+    R3D_INOUT(float3, io_albedo_mul),
+    R3D_INOUT(float,  io_spot_bump),
+    R3D_INOUT(float,  io_spot_rough_delta),
+    R3D_INOUT(float3, io_extra_rad)
+) {
+    float r = sp.pos_radius.w;
+    if (r <= 1e-5f) {
+        return;
+    }
+    float3 d = raw_ref - sp.pos_radius.xyz;
+    float r_max = r * max(sp.normal_aspect.w, 1.0f) * 1.85f;
+    if (dot(d, d) > r_max * r_max) {
+        return;
+    }
+    float n_gate = 1.0f;
+    float n_len2 = dot(sp.normal_aspect.xyz, sp.normal_aspect.xyz);
+    if (n_len2 > 0.25f) {
+        n_gate = smoothstep(0.05f, 0.35f, dot(smooth_n, sp.normal_aspect.xyz));
+        if (n_gate <= 1e-4f) {
+            return;
+        }
+    }
+    float ang = sp.shape_sel.x;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 rot_xy = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+    float3 d_aniso = float3(rot_xy.x, rot_xy.y * sp.normal_aspect.w, d.z);
+    float irreg_n = (noise3d(raw_ref * (1.8f / max(r, 0.0006f)) + float3(sp.shape_sel.w * 13.7f, sp.shape_sel.w * 7.3f, 2.1f)) - 0.5f) * 2.0f;
+    float r_norm = (length(d_aniso) / r) + irreg_n * (sp.shape_sel.y * 0.26f);
+
+    float soft = clamp(sp.pigment_elev.w, 0.08f, 0.95f);
+    float mask = (1.0f - smoothstep(max(1.0f - soft, 0.05f), 1.0f + soft * 0.35f, r_norm)) * n_gate;
+    if (mask > 1e-4f) {
+        float dens = sp.pigment_elev.x;
+        float warm = sp.pigment_elev.y;
+        float3 nevus_ext = mix(float3(1.15f, 1.65f, 2.22f), float3(0.84f, 1.56f, 2.38f), warm);
+        float3 atten = exp(-nevus_ext * (dens * 2.55f * mask));
+        io_albedo_mul *= atten;
+
+        float elev = sp.pigment_elev.z;
+        if (elev > 1e-5f) {
+            float dome = clamp(1.0f - r_norm * r_norm, 0.0f, 1.0f) * n_gate;
+            io_spot_bump += dome * dome * (elev * 1350.0f);
+            io_spot_rough_delta -= dome * 0.08f;
+        } else {
+            io_spot_rough_delta += mask * 0.03f;
+        }
+    }
+
+    float sel = sp.shape_sel.z;
+    if (sel > 0.01f) {
+        float ring = exp(-pow((r_norm - 1.38f) / 0.16f, 2.0f)) * n_gate * sel;
+        io_extra_rad += float3(1.0f, 0.68f, 0.18f) * (ring * 0.65f);
+    }
+}
+
+R3D_INLINE void eval_tissue_region_highlight(
+    GpuTissueRegionHighlight rh,
+    float3                   raw_ref,
+    R3D_INOUT(float3, io_albedo),
+    R3D_INOUT(float3, io_extra_rad)
+) {
+    if (rh.center_active.w < 0.5f || rh.color_alpha.w <= 1e-3f) {
+        return;
+    }
+    float3 q0 = (raw_ref - rh.center_active.xyz) * rh.inv_extents_mirror.xyz;
+    float d2 = dot(q0, q0);
+    if (rh.inv_extents_mirror.w > 0.5f) {
+        float3 c_mir = float3(-rh.center_active.x, rh.center_active.y, rh.center_active.z);
+        float3 q1 = (raw_ref - c_mir) * rh.inv_extents_mirror.xyz;
+        d2 = min(d2, dot(q1, q1));
+    }
+    if (d2 > 2.25f) {
+        return;
+    }
+    float r_ell = sqrt(d2);
+    float a = rh.color_alpha.w;
+    float fill = (1.0f - smoothstep(0.66f, 1.04f, r_ell)) * a;
+    float rim = exp(-pow((r_ell - 0.94f) / 0.10f, 2.0f)) * a;
+    io_albedo = mix(io_albedo, rh.color_alpha.xyz, fill * 0.45f);
+    io_extra_rad += rh.color_alpha.xyz * (fill * 0.14f + rim * 0.48f);
+}
+
 #define R3D_EVAL_TISSUE_VERTEX_DISPLACEMENT(mat_expr, meta, color0_v, uv1_v, out_disp_m)                               \
     do {                                                                                                               \
         (out_disp_m) = 0.0f;                                                                                           \
@@ -297,6 +406,12 @@ R3D_INLINE float eval_dendritic_tributaries(
             R3D_EVAL_TUBULAR_NETWORK((mat_expr), _p_ref, (_rband.z > 0.5f), _palmo, _nplate, _lip_m, _lstrain, _vt);   \
             float _stylize = (mat_expr).canopy_and_stylize.z;                                                          \
             (out_disp_m) = (_vt.y * _relief_m + _vt.z * (0.00072f * _tend_def)) * (1.0f - _stylize * 0.78f);           \
+        }                                                                                                              \
+        if ((meta).w > 0.5f) {                                                                                         \
+            uint _sp_cnt = min(uint((mat_expr).spot_meta.x + 0.5f), 32u);                                              \
+            for (uint _li = 0u; _li < _sp_cnt; ++_li) {                                                                \
+                (out_disp_m) += eval_localized_spot_vertex_disp((mat_expr).localized_spots[_li], (meta).xyz);          \
+            }                                                                                                          \
         }                                                                                                              \
     } while (false)
 
@@ -451,6 +566,195 @@ R3D_INLINE float2 eval_composable_scar(
     return float2(clamp(halo * 0.85f + core * 0.4f, 0.0f, 1.0f), groove);
 }
 
+R3D_INLINE float quad_bezier_dist2(float2 p, float2 p0, float2 p1, float2 p2, R3D_INOUT(float, out_t)) {
+    // 8-segment smooth analytical-curve evaluation with natural endpoint parameter `out_t in [0,1]`
+    float best_d = 1e6f;
+    float best_t = 0.0f;
+    float2 prev = p0;
+    for (int i = 1; i <= 8; ++i) {
+        float t1 = float(i) * 0.125f;
+        float om = 1.0f - t1;
+        float2 cur = (om * om) * p0 + (2.0f * om * t1) * p1 + (t1 * t1) * p2;
+        float2 ab = cur - prev;
+        float denom = max(dot(ab, ab), 1e-10f);
+        float u = clamp(dot(p - prev, ab) / denom, 0.0f, 1.0f);
+        float d = length(p - (prev + ab * u));
+        if (d < best_d) {
+            best_d = d;
+            best_t = (float(i - 1) + u) * 0.125f;
+        }
+        prev = cur;
+    }
+    out_t = best_t;
+    return best_d;
+}
+
+R3D_INLINE float eval_curved_crease(float2 p, float2 p0, float2 p1, float2 p2, float core_w, float outer_w, float weight) {
+    float t = 0.0f;
+    float d = quad_bezier_dist2(p, p0, p1, p2, t);
+    float taper = pow(max(sin(t * kPi), 0.0f), 0.38f);
+    float w_eff = mix(outer_w * 0.52f, outer_w, taper);
+    float c = 1.0f - smoothstep(core_w * 0.45f, max(w_eff, core_w + 1e-5f), d);
+    return c * taper * weight;
+}
+
+R3D_INLINE float eval_acral_anatomical_creases(float3 p_ref, float ax, float palmoplantar_mask, bool cranial_zones) {
+    if (!cranial_zones || palmoplantar_mask <= 0.08f) {
+        return 0.0f;
+    }
+    // Fine organic skin warp so creases follow micro-dermal collagen tension naturally
+    float2 warp2 = float2(
+        (noise3d(p_ref * 240.0f) - 0.5f) * 0.00085f + (noise3d(p_ref * 540.0f) - 0.5f) * 0.00030f,
+        (noise3d(p_ref * 240.0f + float3(7.3f, 2.1f, 5.9f)) - 0.5f) * 0.00085f
+            + (noise3d(p_ref * 540.0f + float3(3.1f, 9.7f, 1.4f)) - 0.5f) * 0.00030f
+    );
+    float2 xz = float2(ax, p_ref.z) + warp2;
+    float crease = 0.0f;
+
+    // 1. Palmar & Volar Digital Flexion Creases (canonical Anny palm xz footprint)
+    float hand_zone = smoothstep(0.18f, 0.58f, palmoplantar_mask)
+        * smoothstep(0.438f, 0.455f, ax)
+        * smoothstep(0.105f, 0.125f, p_ref.y)
+        * (1.0f - smoothstep(0.242f, 0.262f, p_ref.y));
+    if (hand_zone > 0.02f) {
+        // Curved primary palmar creases (hairline 0.45..1.15 mm width, tapered ends!)
+        // Radial thenar crease (life line) wrapping smoothly around the thenar eminence
+        float c_thenar = eval_curved_crease(
+            xz,
+            float2(0.491f, 0.273f),
+            float2(0.483f, 0.246f),
+            float2(0.474f, 0.214f),
+            0.00028f, 0.00118f, 0.92f
+        );
+        // Proximal transverse palmar crease (head line) gently arcing across mid-palm
+        float c_prox = eval_curved_crease(
+            xz,
+            float2(0.492f, 0.271f),
+            float2(0.504f, 0.256f),
+            float2(0.517f, 0.233f),
+            0.00026f, 0.00108f, 0.84f
+        );
+        // Distal transverse palmar crease (heart line) curving from ulnar border toward index-middle web
+        float c_dist = eval_curved_crease(
+            xz,
+            float2(0.522f, 0.220f),
+            float2(0.517f, 0.249f),
+            float2(0.503f, 0.279f),
+            0.00026f, 0.00112f, 0.88f
+        );
+        // Subtle longitudinal central crease (fate line)
+        float c_fate = eval_curved_crease(
+            xz,
+            float2(0.482f, 0.218f),
+            float2(0.496f, 0.238f),
+            float2(0.507f, 0.258f),
+            0.00020f, 0.00080f, 0.36f
+        );
+        // Delicate paired distal wrist flexion creases (rascette)
+        float c_wrist = max(
+            eval_curved_crease(xz, float2(0.464f, 0.204f), float2(0.475f, 0.201f), float2(0.486f, 0.197f), 0.00024f, 0.00095f, 0.56f),
+            eval_curved_crease(xz, float2(0.469f, 0.210f), float2(0.479f, 0.207f), float2(0.489f, 0.203f), 0.00020f, 0.00080f, 0.40f)
+        );
+
+        // Delicate volar digital flexion creases (MCP, paired PIP, DIP across all 5 rays)
+        float c_dig = 0.0f;
+        // Thumb MCP & IP
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.453f, 0.263f), float2(0.459f, 0.267f), float2(0.464f, 0.269f), 0.00020f, 0.00082f, 0.68f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.445f, 0.290f), float2(0.450f, 0.293f), float2(0.455f, 0.295f), 0.00018f, 0.00072f, 0.62f));
+        // Index MCP, PIP, DIP
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.498f, 0.293f), float2(0.503f, 0.292f), float2(0.508f, 0.290f), 0.00020f, 0.00078f, 0.66f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.502f, 0.313f), float2(0.508f, 0.312f), float2(0.513f, 0.311f), 0.00018f, 0.00072f, 0.64f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.505f, 0.332f), float2(0.510f, 0.332f), float2(0.514f, 0.331f), 0.00016f, 0.00064f, 0.54f));
+        // Middle MCP, PIP, DIP
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.512f, 0.277f), float2(0.517f, 0.274f), float2(0.522f, 0.271f), 0.00020f, 0.00078f, 0.66f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.521f, 0.297f), float2(0.527f, 0.295f), float2(0.532f, 0.292f), 0.00018f, 0.00072f, 0.64f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.528f, 0.315f), float2(0.533f, 0.313f), float2(0.538f, 0.310f), 0.00016f, 0.00064f, 0.54f));
+        // Ring MCP, PIP, DIP
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.522f, 0.257f), float2(0.528f, 0.254f), float2(0.533f, 0.250f), 0.00020f, 0.00076f, 0.64f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.533f, 0.273f), float2(0.538f, 0.270f), float2(0.543f, 0.267f), 0.00018f, 0.00070f, 0.62f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.542f, 0.287f), float2(0.546f, 0.285f), float2(0.550f, 0.282f), 0.00016f, 0.00062f, 0.52f));
+        // Pinky MCP, PIP, DIP
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.525f, 0.235f), float2(0.530f, 0.232f), float2(0.535f, 0.229f), 0.00018f, 0.00072f, 0.60f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.534f, 0.245f), float2(0.538f, 0.243f), float2(0.542f, 0.241f), 0.00016f, 0.00066f, 0.58f));
+        c_dig = max(c_dig, eval_curved_crease(xz, float2(0.540f, 0.252f), float2(0.543f, 0.251f), float2(0.546f, 0.249f), 0.00015f, 0.00058f, 0.48f));
+
+        // Subtle secondary palmar reticulation (very fine organic lines in the hollow of the palm)
+        float palm_hollow = smoothstep(0.472f, 0.492f, ax) * (1.0f - smoothstep(0.514f, 0.530f, ax))
+            * smoothstep(0.212f, 0.232f, p_ref.z) * (1.0f - smoothstep(0.268f, 0.286f, p_ref.z));
+        float fine_retic = pow(max(1.0f - abs(noise3d(p_ref * 360.0f + float3(warp2 * 180.0f, 0.0f)) * 2.0f - 1.0f), 0.0f), 5.0f)
+            * palm_hollow * 0.24f;
+
+        float c_major = max(c_thenar, max(c_prox, c_dist));
+        crease = max(crease, max(max(c_major, max(c_fate, c_wrist)), max(c_dig, fine_retic)) * hand_zone);
+    }
+
+    // 2. Plantar Sole & Toe Creases (per-toe digitoplantar web sulci, IP creases, radiating medial-arch folds,
+    //    anterior calcaneal step-off, and heel-rim dermal striae — matches palm/face anatomical fidelity!)
+    float foot_zone = smoothstep(0.16f, 0.54f, palmoplantar_mask)
+        * (1.0f - smoothstep(-0.788f, -0.770f, p_ref.y))
+        * smoothstep(0.138f, 0.149f, ax);
+    if (foot_zone > 0.02f) {
+        // Stage 8C (Iter 2): Soft, organically feathered plantar digitoplantar & toe IP skin folds
+        // (eliminates the razor-sharp 0.22 mm surgical knife-cuts & spurious `c_sub_web` slash across MH5
+        //  in Clay & WorldNormal while keeping natural gentle anatomical creases on toes 1–5!).
+        float c_web = 0.0f;
+        // Hallux root sulcus (gentle feathered roll)
+        c_web = max(c_web, eval_curved_crease(xz, float2(0.151f, 0.159f), float2(0.161f, 0.164f), float2(0.173f, 0.161f), 0.00062f, 0.00240f, 0.36f));
+        // 2nd toe root sulcus
+        c_web = max(c_web, eval_curved_crease(xz, float2(0.176f, 0.163f), float2(0.186f, 0.169f), float2(0.195f, 0.166f), 0.00058f, 0.00220f, 0.32f));
+        // 3rd toe root sulcus
+        c_web = max(c_web, eval_curved_crease(xz, float2(0.196f, 0.166f), float2(0.205f, 0.168f), float2(0.213f, 0.162f), 0.00056f, 0.00210f, 0.30f));
+        // 4th toe root sulcus
+        c_web = max(c_web, eval_curved_crease(xz, float2(0.213f, 0.160f), float2(0.220f, 0.157f), float2(0.227f, 0.152f), 0.00054f, 0.00200f, 0.26f));
+        // 5th toe root sulcus (subtle medial-to-center crease, fading cleanly before lateral MH5 margin!)
+        c_web = max(c_web, eval_curved_crease(xz, float2(0.227f, 0.150f), float2(0.233f, 0.147f), float2(0.238f, 0.143f), 0.00056f, 0.00210f, 0.20f));
+        float c_sub_web = 0.0f;
+
+        // Per-toe plantar interphalangeal flexion creases (soft delicate skin folds, zero hard rings)
+        float c_toe_ip = 0.0f;
+        c_toe_ip = max(c_toe_ip, eval_curved_crease(xz, float2(0.153f, 0.181f), float2(0.161f, 0.183f), float2(0.171f, 0.181f), 0.00050f, 0.00190f, 0.28f));
+        c_toe_ip = max(c_toe_ip, eval_curved_crease(xz, float2(0.180f, 0.184f), float2(0.187f, 0.185f), float2(0.193f, 0.183f), 0.00046f, 0.00175f, 0.24f));
+        c_toe_ip = max(c_toe_ip, eval_curved_crease(xz, float2(0.199f, 0.180f), float2(0.205f, 0.181f), float2(0.211f, 0.178f), 0.00046f, 0.00170f, 0.22f));
+        c_toe_ip = max(c_toe_ip, eval_curved_crease(xz, float2(0.215f, 0.169f), float2(0.221f, 0.168f), float2(0.226f, 0.165f), 0.00044f, 0.00165f, 0.20f));
+        c_toe_ip = max(c_toe_ip, eval_curved_crease(xz, float2(0.230f, 0.156f), float2(0.234f, 0.155f), float2(0.238f, 0.152f), 0.00044f, 0.00160f, 0.16f));
+
+        // Stage 8B (Iter 2): Soft, organically undulating anatomical plantar skin tension creases
+        // (warped along organic skin flow + broken naturally in amplitude so they NEVER look like
+        //  ruler-drawn straight pen lines or tic-tac-toe grids on light or deep soles!).
+        float2 xz_org = xz + float2(
+            0.0022f * sin(xz.y * 85.0f + xz.x * 45.0f) + 0.0010f * cos(xz.y * 195.0f),
+            0.0020f * cos(xz.x * 92.0f - xz.y * 55.0f) + 0.0009f * sin(xz.x * 210.0f)
+        );
+        float org_break = 0.55f + 0.45f * sin(xz.y * 140.0f + xz.x * 110.0f);
+        float c_arch = 0.0f;
+        // Soft curved medial-arch skin folds hugging the concave medial border (NOT straight across mid-sole!)
+        c_arch = max(c_arch, eval_curved_crease(xz_org, float2(0.168f, 0.032f), float2(0.162f, 0.074f), float2(0.168f, 0.114f), 0.00028f, 0.00135f, 0.20f * org_break));
+        c_arch = max(c_arch, eval_curved_crease(xz_org, float2(0.175f, 0.048f), float2(0.169f, 0.086f), float2(0.178f, 0.120f), 0.00026f, 0.00125f, 0.15f * org_break));
+
+        // Delicate curved oblique forefoot flexion fold behind 1st–3rd metatarsal heads
+        float c_fore = eval_curved_crease(xz_org, float2(0.158f, 0.120f), float2(0.180f, 0.128f), float2(0.204f, 0.121f), 0.00028f, 0.00140f, 0.16f * org_break);
+
+        // Very subtle anterior calcaneal transition crease
+        float c_calc = eval_curved_crease(
+            xz_org,
+            float2(0.168f, 0.018f),
+            float2(0.186f, 0.025f),
+            float2(0.204f, 0.019f),
+            0.00032f,
+            0.00150f,
+            0.14f * org_break
+        );
+
+        float c_sole = max(
+            max(max(c_web, c_sub_web * 0.72f), c_toe_ip),
+            max(max(c_arch, c_fore), c_calc)
+        );
+        crease = max(crease, c_sole * foot_zone);
+    }
+
+    return clamp(crease, 0.0f, 1.0f);
+}
+
 R3D_INLINE float eval_directional_compression_furrows(float3 p_ref, float ax, float is_head, float palmoplantar_mask, bool cranial_zones) {
     float warp = (noise3d(p_ref * 135.0f) - 0.5f) * 2.4f + (noise3d(p_ref * 310.0f) - 0.5f) * 0.8f;
 
@@ -488,31 +792,22 @@ R3D_INLINE float eval_directional_compression_furrows(float3 p_ref, float ax, fl
         return organic_fold * 0.65f;
     }
 
-    float3 p_sym = float3(ax, p_ref.y, p_ref.z) + float3(warp * 0.00055f);
-    float dorsal_fingers = smoothstep(0.500f, 0.518f, ax) * smoothstep(0.11f, 0.22f, p_ref.y) * (1.0f - palmoplantar_mask);
+    float dorsal_fingers = smoothstep(0.492f, 0.512f, ax) * smoothstep(0.11f, 0.22f, p_ref.y) * (1.0f - palmoplantar_mask);
     float knuck_u = (ax * 0.55f - p_ref.y * 0.62f + p_ref.z * 0.56f) * 960.0f + warp * 0.9f;
     float knuckle_creases = pow(max(0.5f + 0.5f * sin(knuck_u), 0.0f), 3.0f) * dorsal_fingers;
 
-    float palm_zone = palmoplantar_mask * smoothstep(0.475f, 0.498f, ax) * smoothstep(0.13f, 0.25f, p_ref.y);
-    float palmar_lines = 0.0f;
-    if (palm_zone > 0.02f) {
-        float d_heart = seg_dist3(p_sym, float3(0.516f, 0.188f, 0.285f), float3(0.538f, 0.168f, 0.236f));
-        float d_head  = seg_dist3(p_sym, float3(0.506f, 0.204f, 0.284f), float3(0.530f, 0.184f, 0.240f));
-        float d_life  = seg_dist3(p_sym, float3(0.502f, 0.208f, 0.282f), float3(0.494f, 0.228f, 0.232f));
-        float min_p = min(d_heart, min(d_head, d_life));
-        palmar_lines = (1.0f - smoothstep(0.0004f, 0.0022f, min_p)) * palm_zone * 1.15f;
-    }
+    float acral_lines = eval_acral_anatomical_creases(p_ref, ax, palmoplantar_mask, cranial_zones) * 1.18f;
 
-    float wrist_zone = smoothstep(0.468f, 0.482f, ax) * (1.0f - smoothstep(0.494f, 0.508f, ax))
-        * smoothstep(0.215f, 0.265f, p_ref.y);
+    float wrist_zone = smoothstep(0.455f, 0.470f, ax) * (1.0f - smoothstep(0.484f, 0.498f, ax))
+        * smoothstep(0.200f, 0.255f, p_ref.y);
     float wrist_lines = pow(max(0.5f + 0.5f * sin((ax * 0.68f + p_ref.z * 0.58f) * 1050.0f + warp * 0.6f), 0.0f), 3.4f)
-        * wrist_zone * 0.85f;
+        * wrist_zone * 0.78f;
 
     float neck_zone = smoothstep(0.585f, 0.610f, p_ref.y) * (1.0f - smoothstep(0.665f, 0.685f, p_ref.y))
         * smoothstep(0.01f, 0.06f, p_ref.z);
-    float neck_rings = pow(max(0.5f + 0.5f * sin(p_ref.y * 420.0f + warp * 0.5f), 0.0f), 3.2f) * neck_zone * 0.55f;
+    float neck_rings = pow(max(0.5f + 0.5f * sin(p_ref.y * 420.0f + warp * 0.5f), 0.0f), 3.2f) * neck_zone * 0.48f;
 
-    return max(max(knuckle_creases, palmar_lines), max(wrist_lines, max(neck_rings, organic_fold * 0.48f)));
+    return max(max(knuckle_creases, acral_lines), max(wrist_lines, max(neck_rings, organic_fold * 0.48f)));
 }
 
 R3D_INLINE float eval_resting_anatomical_creases(float3 p_ref, float ax, float is_head, float palmoplantar_mask, float age_rough, bool cranial_zones) {
@@ -520,35 +815,153 @@ R3D_INLINE float eval_resting_anatomical_creases(float3 p_ref, float ax, float i
         return 0.0f;
     }
     float warp = (noise3d(p_ref * 185.0f) - 0.5f) * 0.0007f;
-    float3 p_sym = float3(ax, p_ref.y, p_ref.z) + float3(warp);
+    float acral_rest = eval_acral_anatomical_creases(p_ref, ax, palmoplantar_mask, cranial_zones)
+        * (0.58f + 0.22f * age_rough);
 
-    float palm_zone = palmoplantar_mask * smoothstep(0.475f, 0.498f, ax) * smoothstep(0.13f, 0.25f, p_ref.y);
-    float palmar_lines = 0.0f;
-    if (palm_zone > 0.02f) {
-        float d_heart = seg_dist3(p_sym, float3(0.516f, 0.188f, 0.285f), float3(0.538f, 0.168f, 0.236f));
-        float d_head  = seg_dist3(p_sym, float3(0.506f, 0.204f, 0.284f), float3(0.530f, 0.184f, 0.240f));
-        float d_life  = seg_dist3(p_sym, float3(0.502f, 0.208f, 0.282f), float3(0.494f, 0.228f, 0.232f));
-        palmar_lines = (1.0f - smoothstep(0.0003f, 0.0019f, min(d_heart, min(d_head, d_life)))) * palm_zone * 0.52f;
-    }
-
-    float dorsal_fingers = smoothstep(0.502f, 0.518f, ax) * smoothstep(0.11f, 0.21f, p_ref.y) * (1.0f - palmoplantar_mask);
+    float dorsal_fingers = smoothstep(0.494f, 0.514f, ax) * smoothstep(0.11f, 0.21f, p_ref.y) * (1.0f - palmoplantar_mask);
     float knuck_u = (ax * 0.55f - p_ref.y * 0.62f + p_ref.z * 0.56f) * 960.0f + warp * 950.0f;
     float knuckle_rest = pow(max(0.5f + 0.5f * sin(knuck_u), 0.0f), 4.0f) * dorsal_fingers * (0.28f + 0.26f * age_rough);
 
-    return max(palmar_lines, knuckle_rest);
+    return max(acral_rest, knuckle_rest);
 }
 
-R3D_INLINE float eval_anisotropic_micro_skin(float3 p_ref, float palmoplantar_mask) {
-    float w = (noise3d(p_ref * 420.0f) - 0.5f) * 1.8f;
-    float u1 = (p_ref.x * 0.82f + p_ref.y * 0.57f + p_ref.z * 0.45f) * 2150.0f + w;
-    float u2 = (-p_ref.x * 0.79f + p_ref.y * 0.61f - p_ref.z * 0.38f) * 2150.0f - w * 0.8f;
-    float diamond_sulci = (0.5f + 0.5f * sin(u1)) * (0.5f + 0.5f * sin(u2));
+R3D_INLINE float eval_anisotropic_micro_skin(float3 p_ref, float palmoplantar_mask, float is_head, bool cranial_zones) {
+    // Stage 8: Band-limited 3-axis intersecting Langer rhomboid tension sulci + convex polygonal
+    // epidermal cristae plateaus (eliminates moire banding at medium distances while resolving
+    // organic micro-faceted skin relief under directional and grazing light!).
+    float dp = length(r3d_fwidth(p_ref));
+    float fw_s1 = dp * 2250.0f;
+    float vis_s1 = 1.0f / (1.0f + fw_s1 * fw_s1 * 2.10f);
+    float fw_s2 = dp * 4100.0f;
+    float vis_s2 = 1.0f / (1.0f + fw_s2 * fw_s2 * 1.85f);
+
+    float w1 = (noise3d(p_ref * 310.0f) - 0.5f) * 2.1f + (noise3d(p_ref * 720.0f) - 0.5f) * 0.75f;
+    // Slight regional Langer tension orientation shift (facial/neck vs trunk/limbs)
+    float aniso_y = mix(0.62f, 0.48f, is_head);
+    float u1 = (p_ref.x * 0.80f + p_ref.y * aniso_y + p_ref.z * 0.44f) * 2080.0f + w1;
+    float u2 = (-p_ref.x * 0.76f + p_ref.y * (aniso_y + 0.08f) - p_ref.z * 0.40f) * 2180.0f - w1 * 0.85f;
+    float u3 = (p_ref.x * 0.24f - p_ref.y * 0.86f + p_ref.z * 0.45f) * 1820.0f + w1 * 0.65f;
+    // Sharp V-grooved sulci separating convex polygonal epidermal cristae plateaus
+    float g1 = pow(abs(sin(u1)), 0.52f);
+    float g2 = pow(abs(sin(u2)), 0.52f);
+    float g3 = pow(abs(sin(u3)), 0.58f);
+    float cristae_pri = mix(0.68f, (g1 * g2 * 0.72f + g3 * 0.28f), vis_s1);
+    float sec_u = (p_ref.x * 0.54f - p_ref.y * 0.71f + p_ref.z * 0.44f) * 4050.0f + w1 * 1.35f;
+    float cristae_sec = mix(0.65f, pow(abs(sin(sec_u)), 0.55f), vis_s2);
+    float diamond_sulci = clamp(cristae_pri * 0.76f + cristae_sec * 0.24f, 0.0f, 1.0f);
+
     if (palmoplantar_mask > 0.02f) {
-        float swirl = noise3d(p_ref * 145.0f) * 6.5f;
-        float ridges = 0.5f + 0.5f * sin((p_ref.x + p_ref.y * 0.75f + p_ref.z * 0.65f) * 3600.0f + swirl);
-        return mix(diamond_sulci, ridges, clamp(palmoplantar_mask * 1.25f, 0.0f, 1.0f));
+        // Stage 8B: True Anatomical Papillary Dermatoglyphic Friction-Ridge Flow Fields (~0.44 mm pitch ONLY;
+        // ZERO coarse 1.2 mm / 9 mm periodic wood-grain gratings! Resolves as silky curved papillary ridges
+        // at close macro distance and filters seamlessly via Toksvig variance into velvety matte keratin!).
+        float fw_hi = dp * 14200.0f;
+        float vis_hi = 1.0f / (1.0f + fw_hi * fw_hi * 1.15f);
+
+        float ax = abs(p_ref.x);
+        // Smooth C^inf organic flow + subtle ridge-bifurcation minutiae modulation
+        float flow_warp = 1.35f * sin(ax * 76.0f + p_ref.z * 62.0f)
+            + 0.88f * cos(p_ref.z * 114.0f - ax * 94.0f + p_ref.y * 44.0f)
+            + 0.48f * sin((ax * 0.61f + p_ref.z * 0.79f) * 260.0f);
+
+        float ridge_coord = (p_ref.x * 0.62f + p_ref.z * 0.78f + p_ref.y * 0.22f);
+        if (cranial_zones) {
+            if (p_ref.y < -0.58f) {
+                // Plantar Sole Dermatoglyphic Field:
+                float2 heel_d = float2((ax - 0.194f) * 1.12f, (p_ref.z + 0.016f) * 0.92f);
+                float phi_heel = length(heel_d);
+                float w_heel = 1.0f - smoothstep(-0.004f, 0.036f, p_ref.z);
+
+                float phi_arch = (ax - 0.165f) * 0.82f + (p_ref.z - 0.055f) * 0.57f
+                    + 0.0040f * sin((p_ref.z - 0.045f) * 42.0f);
+                float w_arch = smoothstep(-0.008f, 0.030f, p_ref.z)
+                    * (1.0f - smoothstep(0.080f, 0.116f, p_ref.z));
+
+                float2 ball_d = float2((ax - 0.192f) * 0.72f, (p_ref.z - 0.116f) * 1.28f);
+                float phi_ball = length(ball_d) * 0.86f + (ax - 0.192f) * 0.34f;
+                float w_ball = smoothstep(0.078f, 0.112f, p_ref.z)
+                    * (1.0f - smoothstep(0.138f, 0.156f, p_ref.z));
+
+                float phi_toe = (p_ref.z - 0.162f) * 0.92f - 0.0024f * cos((ax - 0.164f) * 374.0f);
+                float w_toe = smoothstep(0.136f, 0.156f, p_ref.z);
+
+                float w_sum = max(w_heel + w_arch + w_ball + w_toe, 1e-4f);
+                ridge_coord = (phi_heel * w_heel + phi_arch * w_arch + phi_ball * w_ball + phi_toe * w_toe) / w_sum;
+            } else if (ax > 0.43f) {
+                // Palmar Hand Dermatoglyphic Field:
+                float2 th_d = float2((ax - 0.466f) * 1.05f, (p_ref.z - 0.236f) * 0.90f);
+                float phi_palm = length(th_d) * 0.65f + (ax * 0.55f + p_ref.z * 0.83f) * 0.35f;
+                float2 dig_d = float2((ax - 0.520f) * 1.10f, (p_ref.z - 0.295f) * 0.92f);
+                float phi_dig = length(dig_d) + 0.0012f * sin(p_ref.y * 140.0f);
+                float w_dig = max(smoothstep(0.275f, 0.312f, p_ref.z), smoothstep(0.515f, 0.542f, ax));
+                ridge_coord = mix(phi_palm, phi_dig, w_dig);
+            }
+        }
+
+        // True ~0.44 mm papillary friction ridges (`14,200 rad/m`), band-limited cleanly by `vis_hi`
+        float phase_hi = ridge_coord * 14200.0f + flow_warp;
+        float ridge_wave_hi = pow(0.5f + 0.5f * sin(phase_hi), 0.74f);
+        // Very subtle fine epidermal micro-grain (high-frequency non-periodic, zero visible stripes!)
+        float fw_fine = dp * 3800.0f;
+        float vis_fine = 1.0f / (1.0f + fw_fine * fw_fine * 2.2f);
+        float fine_grain = (noise3d(p_ref * 1650.0f) - 0.5f) * 0.14f * vis_fine;
+        float glabrous_val = clamp(mix(0.56f, ridge_wave_hi, vis_hi * 0.85f) + fine_grain, 0.0f, 1.0f);
+        return mix(diamond_sulci, glabrous_val, clamp(palmoplantar_mask * 1.15f, 0.0f, 1.0f));
     }
     return diamond_sulci;
+}
+
+// Stage 8B: Whole-Body Regional Biophysical Chromatic & Roughness Heterogeneity
+// Returns `(vascular_delta, melanin_delta, roughness_delta, warm_erythema)` strictly on `_is_body`,
+// smoothly fading to `0.0` above `p_ref.y > 0.54` so the neck-to-head seam stays 100.0% invisible!
+R3D_INLINE float4 eval_body_biophysical_zones(
+    float3 p_ref,
+    float  ax,
+    float  is_body,
+    float  palmo_mask,
+    float  nail_plate,
+    float  detail_keep
+) {
+    float body_gate = is_body * (1.0f - smoothstep(0.52f, 0.60f, p_ref.y))
+        * (1.0f - palmo_mask) * (1.0f - nail_plate) * detail_keep;
+    if (body_gate <= 0.005f) {
+        return float4(0.0f);
+    }
+
+    // Meso-scale living capillary & pigment mottling (2–7 cm organic physiological variation)
+    float meso_v = (noise3d(p_ref * 24.0f + float3(3.1f, 1.7f, 5.4f)) * 0.62f
+        + noise3d(p_ref * 68.0f + float3(9.4f, 2.3f, 7.1f)) * 0.38f - 0.5f);
+    float meso_m = (noise3d(p_ref * 19.0f + float3(13.7f, 6.2f, 2.8f)) * 0.65f
+        + noise3d(p_ref * 54.0f + float3(4.2f, 11.5f, 8.9f)) * 0.35f - 0.5f);
+
+    // Bony & extensor prominence warmth (knees/patellae, elbows, ankles/malleoli, shoulders/acromion, knuckles)
+    float knee_p = exp(-pow((p_ref.y + 0.390f) / 0.052f, 2.0f) - pow((ax - 0.135f) / 0.055f, 2.0f))
+        * smoothstep(0.005f, 0.052f, p_ref.z);
+    float elbow_p = exp(-pow((p_ref.y - 0.382f) / 0.048f, 2.0f) - pow((ax - 0.352f) / 0.052f, 2.0f))
+        * smoothstep(0.02f, -0.025f, p_ref.z);
+    float ankle_p = exp(-pow((p_ref.y + 0.735f) / 0.048f, 2.0f)) * smoothstep(0.145f, 0.185f, ax);
+    float shoulder_p = exp(-pow((p_ref.y - 0.535f) / 0.055f, 2.0f) - pow((ax - 0.185f) / 0.065f, 2.0f));
+    float chest_p = smoothstep(0.32f, 0.50f, p_ref.y) * (1.0f - smoothstep(0.12f, 0.24f, ax))
+        * smoothstep(0.04f, 0.11f, p_ref.z);
+    float knuckle_p = smoothstep(0.495f, 0.525f, ax) * smoothstep(0.10f, 0.22f, p_ref.y);
+    float glute_fold = exp(-pow((p_ref.y + 0.028f) / 0.038f, 2.0f)) * smoothstep(-0.02f, -0.085f, p_ref.z)
+        * smoothstep(0.015f, 0.055f, ax);
+
+    float prom_erythema = clamp(
+        knee_p * 0.58f + elbow_p * 0.55f + ankle_p * 0.48f + shoulder_p * 0.36f
+            + chest_p * 0.30f + knuckle_p * 0.45f + glute_fold * 0.32f,
+        0.0f, 1.0f
+    );
+
+    // Regional roughness modulation: dewier seborrhoeic upper chest/back/shoulders vs drier shins/knees/elbows/ankles
+    float shin_dry = smoothstep(-0.36f, -0.44f, p_ref.y) * smoothstep(-0.78f, -0.68f, p_ref.y)
+        * smoothstep(0.00f, 0.045f, p_ref.z);
+    float extensor_dry = clamp(knee_p * 0.75f + elbow_p * 0.85f + ankle_p * 0.65f + shin_dry * 0.55f + knuckle_p * 0.60f, 0.0f, 1.0f);
+    float seborr_smooth = clamp(chest_p * 0.75f + shoulder_p * 0.55f, 0.0f, 1.0f);
+
+    float vasc_d = (meso_v * 0.14f + prom_erythema * 0.11f) * body_gate;
+    float mel_d = (meso_m * 0.022f + (knee_p + elbow_p) * 0.014f) * body_gate;
+    float rough_d = (extensor_dry * 0.072f - seborr_smooth * 0.045f + meso_m * 0.032f) * body_gate;
+    return float4(vasc_d, mel_d, rough_d, prom_erythema * body_gate);
 }
 
 R3D_INLINE float3 compute_composable_chromophore_albedo(
@@ -584,14 +997,27 @@ R3D_INLINE float3 compute_composable_chromophore_albedo(
     float  tendon_mask,
     float  epidermal_detail_delta
 ) {
-    float palmo_inhib = 1.0f - clamp(palmoplantar_mask * friction_pad_lightening * 0.74f, 0.0f, 0.86f);
+    float palmo_mask_c = clamp(palmoplantar_mask, 0.0f, 1.0f);
+    // Stage 8B Biophysical DKK1 Melanocyte Inhibition (Yamaguchi et al. 2004/2007):
+    // Keeps constitutive baseline warmth intact on light Fitzpatrick I–III soles/palms (never bleaching
+    // into dead neutral grey!), while authentically lightening Fitzpatrick IV–VI palms & soles into warm rosy-tan!
+    float cm_norm = pow(clamp(base_pigment / 0.96f, 0.0005f, 1.0f), 1.6666667f);
+    float dkk1_pigment_scale = mix(0.14f, 0.86f, smoothstep(0.24f, 0.58f, base_pigment));
+    float eff_lightening = max(friction_pad_lightening, 0.68f * smoothstep(0.36f, 0.75f, base_pigment));
+    float acral_atten = clamp(palmo_mask_c * eff_lightening * dkk1_pigment_scale, 0.0f, 0.82f);
+    float cm_acral = cm_norm * (1.0f - acral_atten);
+    float m_base_acral = clamp(pow(max(cm_acral, 0.0001f), 0.60f) * 0.96f, 0.015f, 0.985f);
+    // Subtle feathered dorsal-ventral Wallace's line border transition
+    float wallace_line = palmo_mask_c * (1.0f - palmo_mask_c) * 4.0f * smoothstep(0.22f, 0.62f, base_pigment);
     float areola_mel_boost = kSpecHasLandmarks
         ? ((areola_mask * 0.22f + papilla_mask * 0.11f) * radial_landmark_pigment * (1.0f - base_pigment * 0.56f))
         : 0.0f;
 
-    float m = clamp(base_pigment * palmo_inhib + areola_mel_boost + epidermal_detail_delta, 0.015f, 0.985f);
+    float m = clamp(m_base_acral + wallace_line * 0.022f + areola_mel_boost + epidermal_detail_delta, 0.015f, 0.985f);
     float local_warmth = clamp(
         pigment_warmth
+            + wallace_line * 0.10f
+            + palmo_mask_c * 0.24f * (1.0f - m * 0.40f)
             + (kSpecHasLandmarks ? (areola_mask * 0.18f * radial_landmark_pigment) : 0.0f)
             + cranial_zones.x * 0.12f * (1.0f - m * 0.5f),
         0.0f,
@@ -605,7 +1031,8 @@ R3D_INLINE float3 compute_composable_chromophore_albedo(
     float areola_blood = kSpecHasLandmarks
         ? ((areola_mask * 0.42f + papilla_mask * 0.28f) * clamp(radial_landmark_pigment, 0.0f, 1.4f))
         : 0.0f;
-    float palmo_blood = palmoplantar_mask * 0.26f * friction_pad_lightening;
+    // Calibrated palmoplantar papillary capillary perfusion (warm living vascularity, zero bruised brown!)
+    float palmo_blood = palmo_mask_c * (0.04f + 0.10f * clamp(vascular_zone - 0.34f, -0.06f, 0.30f));
     float zone_blood_delta = cranial_zones.y * 0.18f - cranial_zones.x * 0.06f - tendon_mask * 0.10f - white_roll * 0.12f;
     float blood = clamp(
         perfusion_density * (0.28f + 0.88f * clamp(vascular_zone + zone_blood_delta, 0.02f, 1.75f)) + areola_blood + palmo_blood,
@@ -615,6 +1042,24 @@ R3D_INLINE float3 compute_composable_chromophore_albedo(
     float3 dermal_scatter = substrate_scatter * exp(-perfusion_ext * (blood * perfusion_opt_scale));
 
     float3 skin_rgb = epidermal_transmittance * dermal_scatter;
+
+    // Stage 8B (Iter 2): Living Glabrous Palmoplantar Chromophores — warm creamy-peach/ivory stratum corneum
+    // + clean rosy-coral arteriolar blush on pulps/rims (eliminates BOTH cement-grey AND orange-brown blotches!)
+    if (palmo_mask_c > 0.005f) {
+        float mel_vis = 1.0f - pow(m, 0.90f) * 0.62f;
+        float pulp_rosy = smoothstep(0.32f, 0.50f, vascular_zone);
+        // Subtle intrinsic stratum-corneum keratin & β-carotene blue absorption -> warm living ivory-peach
+        float3 ker_absorb = exp(-float3(0.022f, 0.105f, 0.275f) * (palmo_mask_c * (0.55f + 0.45f * mel_vis)));
+        skin_rgb *= ker_absorb;
+        // Clean rosy-pink oxygenated arteriolar blush on toe/finger pulps & peripheral margins
+        float3 hb_oxy_coral = mix(
+            skin_rgb * float3(1.10f, 0.94f, 0.90f) + float3(0.026f, 0.008f, 0.009f),
+            float3(0.78f, 0.44f, 0.41f),
+            0.18f * mel_vis
+        );
+        float blush_w = clamp(palmo_mask_c * (0.14f + 0.30f * pulp_rosy) * mel_vis, 0.0f, 0.46f);
+        skin_rgb = mix(skin_rgb, clamp(hb_oxy_coral, float3(0.03f), float3(0.95f)), blush_w);
+    }
 
     if (kSpecHasLandmarks) {
         if (cranial_zones.z > 0.005f) {
@@ -651,7 +1096,7 @@ R3D_INLINE float3 compute_composable_chromophore_albedo(
             float3 lip_pigment = mix(float3(0.68f, 0.24f, 0.25f), float3(0.22f, 0.08f, 0.09f), pow(m, 1.15f) * 0.82f);
             float3 wet_mucosa  = mix(float3(0.58f, 0.16f, 0.19f), float3(0.19f, 0.06f, 0.075f), pow(m, 1.10f) * 0.80f);
             float3 target_lip = mix(lip_pigment, wet_mucosa, wetline * 0.65f);
-            float3 lip_red_boost = mix(skin_rgb, target_lip, clamp(mucosal_vermilion_ctrl, 0.2f, 1.5f) * 0.78f);
+            float3 lip_red_boost = mix(skin_rgb, target_lip, clamp(mucosal_vermilion_ctrl * 0.78f, 0.0f, 0.96f));
             skin_rgb = mix(skin_rgb, lip_red_boost, smoothstep(0.05f, 0.75f, lip_mask));
         }
     }
@@ -734,7 +1179,7 @@ R3D_INLINE ChamberSurfaceEval eval_refractive_chamber_surface(
     float pupil_inner = clamp(0.045f + pupil_dil * 0.026f, 0.019f, 0.075f);
     float pupil_outer = pupil_inner + 0.011f;
     float pupil_edge = smoothstep(pupil_outer, pupil_inner, r);
-    float iris_outer = max(smoothstep(0.194f, 0.174f, r), smoothstep(0.22f, 0.65f, iris_vgroup) * (1.0f - dome_gate * 0.5f));
+    float iris_outer = max(smoothstep(0.194f, 0.174f, r), smoothstep(0.22f, 0.65f, iris_vgroup) * smoothstep(0.22f, 0.185f, r) * (1.0f - dome_gate * 0.5f));
     float iris_start = pupil_inner + 0.002f;
     float iris_t = clamp((r - iris_start) / max(0.186f - iris_start, 0.04f), 0.0f, 1.0f);
 
@@ -950,10 +1395,14 @@ struct ComposableTissueEval {
     float3 lit_albedo;
     float3 smooth_n;
     float3 world_micro_n;
+    float3 coat_n;
     float3 f0;
+    float  f90;
     float  aa_rough;
     float  sebum_cc;
     float  sebum_cc_rough;
+    float  coat_f0;
+    float  coat_f90;
     float  raw_ao;
     float  curvature;
     float  sss_eff;
@@ -1007,16 +1456,17 @@ struct ComposableTissueEval {
         float4 _rlpos = (mat_expr).radial_landmark_pos_en;                                                             \
         float4 _lmpar = (mat_expr).landmarks_params;                                                                   \
         if (kSpecHasLandmarks) {                                                                                       \
-            if (_rlpos.w > 0.5f) {                                                                                     \
+            if (_rlpos.w > 1e-5f) {                                                                                    \
                 float3 _nip_l = _rlpos.xyz;                                                                            \
                 float3 _nip_r = float3(-_nip_l.x, _nip_l.y, _nip_l.z);                                                 \
                 float _arad = max(_lmpar.y, 0.005f);                                                                   \
+                float _prad = (_rlpos.w < 0.25f) ? _rlpos.w : (_arad * 0.26f);                                         \
                 float _dnip = _bilat_sym                                                                               \
                     ? min(length(_p_ref - _nip_l), length(_p_ref - _nip_r))                                            \
                     : length(_p_ref - _nip_l);                                                                         \
                 float _dwarp = _dnip + (noise3d(_p_ref * 230.0f) - 0.5f) * 0.0020f;                                    \
                 _areola_m = (1.0f - smoothstep(_arad * 0.70f, _arad * 1.06f, _dwarp)) * _is_body;                      \
-                _papilla_m = (1.0f - smoothstep(0.0036f, 0.0066f, _dnip)) * _is_body;                                  \
+                _papilla_m = (1.0f - smoothstep(_prad * 0.72f, _prad * 1.10f, _dnip)) * _is_body;                      \
             }                                                                                                          \
             if (_cranial_en) {                                                                                         \
                 _groin_reg = _is_body                                                                                  \
@@ -1029,9 +1479,9 @@ struct ComposableTissueEval {
             }                                                                                                          \
             if (abs(_lmpar.z) > 1e-5f || abs(_lmpar.w) > 1e-5f) {                                                      \
                 _navel_ao = _is_body                                                                                   \
-                    * exp(-(pow(_p_ref.x / 0.0068f, 2.0f) + pow((_p_ref.y - _lmpar.z) / 0.0078f, 2.0f)))               \
+                    * exp(-(pow(_p_ref.x / 0.0044f, 2.0f) + pow((_p_ref.y - _lmpar.z) / 0.0072f, 2.0f)))               \
                     * smoothstep(_lmpar.w - 0.01f, _lmpar.w + 0.01f, _p_ref.z)                                         \
-                    * 0.42f;                                                                                           \
+                    * 0.14f;                                                                                           \
             }                                                                                                          \
         }                                                                                                              \
         float4 _pext = (mat_expr).primary_ext_conc;                                                                    \
@@ -1086,22 +1536,63 @@ struct ComposableTissueEval {
         float4 _czones = (kSpecHasLandmarks && _cranial_en)                                                            \
             ? (eval_cranial_chromatic_zones(_p_ref, _ax, _is_head, _lip_mask, _detail_keep) * (1.0f - _stylize * 0.60f))\
             : float4(0.0f);                                                                                            \
+        float4 _bzones = (kSpecHasLandmarks && _cranial_en)                                                            \
+            ? (eval_body_biophysical_zones(_p_ref, _ax, _is_body, _palmo, _nail_plate, _detail_keep) * (1.0f - _stylize * 0.65f))\
+            : float4(0.0f);                                                                                            \
         float _flush_z = clamp((_vasc_base - 0.20f) * 2.2f, 0.0f, 1.0f) * _is_head;                                    \
-        float _jperf = _jker_mask * (_wk.z - 0.55f) * 0.42f;                                                           \
+        float _jperf = _jker_mask * (1.0f - _palmo) * (_wk.z - 0.55f) * 0.42f;                                         \
         float _sblood = _comp_strain * 0.30f - _stretch_strain * 0.46f;                                                \
         float _vascular = clamp(                                                                                       \
             _vasc_base + _sc1.w * _flush_z * 0.55f + _jperf + _groin_reg * 0.22f                                       \
-            + _cuticle * 0.18f + _sblood + _mottle * 1.15f,                                                            \
+            + _cuticle * 0.18f + _sblood + _mottle * 1.15f + _bzones.x,                                                \
             0.02f, 1.65f                                                                                               \
         );                                                                                                             \
+        float _acral_crease_m = kSpecHasMicroRelief                                                                    \
+            ? (eval_acral_anatomical_creases(_p_ref, _ax, _palmo, _cranial_en) * _detail_keep)                         \
+            : 0.0f;                                                                                                    \
+        float _acral_callus = _palmo * clamp(_jker_mask * (0.72f + 0.28f * _wk.z), 0.0f, 1.0f);                        \
+        float _palmo_pigment_eff = _palmo * (0.54f + 0.46f * clamp(_jker_mask, 0.0f, 1.0f));                           \
         float3 _albedo = compute_composable_chromophore_albedo(                                                        \
             _pext.xyz, _sext.xyz, _pext.w, _sext.w, _sub_opt.w, _cextra.x,                                             \
             _sub_opt.xyz, _perf.xyz, _perf.w, _ven.w, _ven.xyz,                                                        \
             _cextra.z, _cextra.w, _slab.w, _lmpar.x, _mff.z, _mff.x,                                                   \
-            _vascular, _czones, _lip_mask, _white_roll, _wetline,                                                      \
-            _areola_m, _papilla_m, _palmo, _orb_dark, _beard_z, _scar_m,                                               \
-            _vein_m, _tend_bump, _freckles + _mole + _mottle * 0.5f                                                    \
+            _vascular * (1.0f - _acral_callus * 0.10f) + _acral_crease_m * 0.025f,                                     \
+            _czones, _lip_mask, _white_roll, _wetline,                                                                 \
+            _areola_m, _papilla_m, _palmo_pigment_eff, _orb_dark, _beard_z, _scar_m,                                   \
+            _vein_m, _tend_bump,                                                                                       \
+            _freckles + _mole + _mottle * 0.5f + _bzones.y + _acral_crease_m * (0.008f + 0.018f * _pext.w)             \
         );                                                                                                             \
+        if (_bzones.w > 0.005f) {                                                                                      \
+            /* Subtle warm oxygenated prominence blush on knees, elbows, ankles, shoulders & knuckles */               \
+            float _bmel = 1.0f - pow(max(_pext.w, 0.0f), 0.90f) * 0.65f;                                               \
+            _albedo = mix(_albedo, _albedo * float3(1.06f, 0.93f, 0.89f) + float3(0.014f, 0.003f, 0.002f), clamp(_bzones.w * 0.28f * _bmel, 0.0f, 0.24f));\
+        }                                                                                                              \
+        if (_acral_callus > 0.01f) {                                                                                   \
+            /* Warm luminous creamy-ivory stratum corneum Mie translucency over heel & metatarsal calluses */          \
+            float _callus_mel = 1.0f - pow(max(_pext.w, 0.0f), 0.85f) * 0.55f;                                         \
+            float3 _ker_warm = _albedo * float3(1.10f, 1.04f, 0.90f) + float3(0.044f, 0.030f, 0.014f) * _callus_mel;   \
+            _albedo = mix(_albedo, clamp(_ker_warm, float3(0.04f), float3(0.95f)), clamp(_acral_callus * 0.36f, 0.0f, 0.38f));\
+        }                                                                                                              \
+        /* Stage 8C (Iter 2): Photographic regional plantar differentiation (strictly plantar feet; 0% effect on palms!) */\
+        float _is_plantar_foot = _palmo * (1.0f - smoothstep(-0.62f, -0.48f, _p_ref.y));                               \
+        if (_is_plantar_foot > 0.01f) {                                                                                \
+            float _pf_mel = 1.0f - pow(max(_pext.w, 0.0f), 0.90f) * 0.44f;                                             \
+            /* High-perfusion rosy-coral zones: 5 toe pulps, forefoot ball, lateral border & heel rim */               \
+            float _pf_rosy = smoothstep(0.28f, 0.47f, _vasc_base) * (1.0f - clamp(_comp_strain * 1.1f, 0.0f, 0.45f));  \
+            /* Non-weight-bearing medial longitudinal arch vault: paler translucent creamy ivory */                    \
+            float _pf_arch = (1.0f - smoothstep(0.16f, 0.30f, _vasc_base)) * (1.0f - smoothstep(0.08f, 0.36f, _jker_mask));\
+            /* Thick central weight-bearing callus core (heel apex / MH1 / MH5): warm golden-ivory keratin */          \
+            float _pf_callus_core = smoothstep(0.55f, 0.86f, _jker_mask) * (1.0f - smoothstep(0.24f, 0.42f, _vasc_base));\
+            float3 _rose_tgt = _albedo * float3(1.14f, 0.85f, 0.84f) + float3(0.052f, 0.010f, 0.016f) * _pf_mel;       \
+            float3 _arch_tgt = _albedo * float3(1.14f, 1.15f, 1.12f) + float3(0.064f, 0.060f, 0.048f) * _pf_mel;       \
+            float3 _core_tgt = _albedo * float3(1.13f, 1.08f, 0.92f) + float3(0.056f, 0.045f, 0.016f) * _pf_mel;       \
+            _albedo = mix(_albedo, clamp(_rose_tgt, float3(0.04f), float3(0.96f)), clamp(_pf_rosy * _is_plantar_foot * 0.48f, 0.0f, 0.48f));\
+            _albedo = mix(_albedo, clamp(_arch_tgt, float3(0.04f), float3(0.96f)), clamp(_pf_arch * _is_plantar_foot * 0.60f, 0.0f, 0.60f));\
+            _albedo = mix(_albedo, clamp(_core_tgt, float3(0.04f), float3(0.96f)), clamp(_pf_callus_core * _is_plantar_foot * 0.40f, 0.0f, 0.40f));\
+            /* Subtle warm rosy crease shading along digitoplantar & arch lines */                                     \
+            float3 _crease_tint = _albedo * float3(1.04f, 0.88f, 0.85f);                                               \
+            _albedo = mix(_albedo, _crease_tint, clamp(_acral_crease_m * _is_plantar_foot * 0.24f, 0.0f, 0.24f));      \
+        }                                                                                                              \
         if (kSpecHasLandmarks && _nail_plate > 0.003f) {                                                               \
             float _lunula = 1.0f - smoothstep(0.12f, 0.22f, _nail_t);                                                  \
             float _ftip = smoothstep(0.82f, 0.88f, _nail_t);                                                           \
@@ -1134,7 +1625,7 @@ struct ComposableTissueEval {
             float _bw_drive = (max(_comp_strain - 0.065f, 0.0f) * 2.2f * _bflex + max(_comp_strain - 0.13f, 0.0f) * 1.35f) * _is_body;\
             _dyn_wrinkle = (_cfurrow * (_hw_drive + _bw_drive) * _detail_keep) + _rcrease;                             \
         }                                                                                                              \
-        float _wrinkle_ao = 1.0f - clamp(_dyn_wrinkle * 0.22f, 0.0f, 0.32f);                                           \
+        float _wrinkle_ao = 1.0f - clamp(_dyn_wrinkle * mix(0.22f, 0.16f, _palmo), 0.0f, 0.32f);                       \
         float _canopy_sh = 0.0f;                                                                                       \
         if (_csty.x > 0.01f && _p_ref.y > 0.705f) {                                                                    \
             float _fline = 0.842f - _csty.y * 0.044f + 0.016f * smoothstep(0.03f, 0.075f, _ax);                        \
@@ -1153,81 +1644,147 @@ struct ComposableTissueEval {
         _albedo = _albedo * _sroot_tint * _can_tint * _cav_atten;                                                      \
         float3 _smooth_n = (tbn)[2];                                                                                   \
         float3 _micro_n = _smooth_n;                                                                                   \
+        float3 _spot_alb_mul = float3(1.0f);                                                                           \
+        float _spot_bump = 0.0f;                                                                                       \
+        float _spot_rdelta = 0.0f;                                                                                     \
+        float3 _spot_extra_rad = float3(0.0f);                                                                         \
+        if (kSpecHasLocalizedSpots) {                                                                                  \
+            uint _sp_cnt = min(uint((mat_expr).spot_meta.x + 0.5f), 32u);                                              \
+            for (uint _li = 0u; _li < _sp_cnt; ++_li) {                                                                \
+                eval_localized_spot_fragment_step(                                                                     \
+                    (mat_expr).localized_spots[_li], _raw_ref, _smooth_n,                                              \
+                    _spot_alb_mul, _spot_bump, _spot_rdelta, _spot_extra_rad                                           \
+                );                                                                                                     \
+            }                                                                                                          \
+            _albedo *= _spot_alb_mul;                                                                                  \
+        }                                                                                                              \
         float _pores_pri = 1.0f;                                                                                       \
         float _tension_relax = 1.0f - clamp(_stretch_strain * 1.85f, 0.0f, 0.65f);                                     \
+        float _dp_micro = length(r3d_fwidth(_p_ref));                                                                  \
+        float _micro_vis = 1.0f / (1.0f + (_dp_micro * 2400.0f) * (_dp_micro * 2400.0f) * 1.10f);                      \
+        float _palmo_ridge_vis = 1.0f / (1.0f + (_dp_micro * 8500.0f) * (_dp_micro * 8500.0f) * 0.90f);                \
         if (kSpecHasMicroRelief) {                                                                                     \
-            _pores_pri = voronoi_cells_3d(_p_ref, 1080.0f);                                                            \
-            float _pores_mic = voronoi_cells_3d(_p_ref * float3(1.12f, 0.94f, 1.06f) + float3(0.37f, 0.19f, 0.51f), 2100.0f);\
-            float _aniso_m = eval_anisotropic_micro_skin(_p_ref, _palmo);                                              \
+            /* Band-limited concave follicular pore ostia craters (prominent on T-zone/face/upper trunk, finer on limbs) */\
+            float _pore_v1 = voronoi_cells_3d(_p_ref, 1080.0f);                                                        \
+            float _pore_v2 = voronoi_cells_3d(_p_ref * float3(1.12f, 0.94f, 1.06f) + float3(0.37f, 0.19f, 0.51f), 2150.0f);\
+            _pores_pri = _pore_v1;                                                                                     \
+            float _pore_crater = -(pow(clamp(1.0f - _pore_v1, 0.0f, 1.0f), 2.35f) * 0.78f                              \
+                + pow(clamp(1.0f - _pore_v2, 0.0f, 1.0f), 2.50f) * 0.32f) * _micro_vis;                                \
+            float _aniso_m = eval_anisotropic_micro_skin(_p_ref, _palmo, _is_head, _cranial_en);                       \
             float _lip_ln = kSpecHasMucosalZone                                                                        \
                 ? ((sin(_p_ref.x * 1650.0f + noise3d(_p_ref * 250.0f) * 3.5f) * 0.5f + 0.5f) * (1.0f - _wetline * 0.65f))\
                 : 0.0f;                                                                                                \
-            float _fwrink = noise3d(_p_ref * 440.0f);                                                                  \
+            float _fwrink = (noise3d(_p_ref * 420.0f) - 0.5f) * _micro_vis;                                            \
             float _montg = kSpecHasLandmarks                                                                           \
                 ? ((1.0f - voronoi_cells_3d(_p_ref + float3(0.13f, 0.27f, 0.07f), 420.0f)) * _areola_m)                \
                 : 0.0f;                                                                                                \
             float _nlong = sin((_p_ref.x + _p_ref.z) * 2600.0f) * 0.5f + 0.5f;                                         \
-            float _pzone_eff = _sebum_zone * (1.0f - _lip_mask) * (1.0f - _scar_m * 0.95f)                             \
-                * (1.0f - _areola_m * 0.65f) * (1.0f - _nail_plate) * _tension_relax;                                  \
-            float _sheight = ((_pores_pri * 0.60f + _pores_mic * 0.26f) * _pzone_eff)                                  \
-                + _aniso_m * (0.20f + 0.28f * _palmo) * (1.0f - _lip_mask) * (1.0f - _nail_plate) * _tension_relax     \
+            float _pzone_eff = clamp(_sebum_zone * 1.15f + 0.14f, 0.0f, 1.0f) * (1.0f - _lip_mask)                     \
+                * (1.0f - _palmo) * (1.0f - _scar_m * 0.95f) * (1.0f - _areola_m * 0.65f)                              \
+                * (1.0f - _nail_plate) * _tension_relax;                                                               \
+            float _sheight = (_pore_crater * 0.92f * _pzone_eff)                                                       \
+                + _aniso_m * mix(0.46f + 0.16f * _wk.x, 0.72f + 0.18f * _acral_callus, _palmo)                         \
+                    * (1.0f - _lip_mask) * (1.0f - _nail_plate) * _tension_relax                                       \
                 + _lip_ln * _lip_mask * 0.58f                                                                          \
                 + _white_roll * 0.42f                                                                                  \
-                + _fwrink * (_wk.x * 0.42f + _jker_mask * _wk.z * 0.22f) * (1.0f - _nail_plate)                        \
+                + _fwrink * (_wk.x * 0.52f + _jker_mask * (1.0f - _palmo) * _wk.z * 0.26f) * (1.0f - _nail_plate)      \
                 + _montg * 0.42f                                                                                       \
                 + _vein_bump * 2.85f                                                                                   \
                 + _tend_bump * 2.15f                                                                                   \
                 + _fine_veins * 0.28f                                                                                  \
                 + _nlong * _nail_plate * 0.08f                                                                         \
+                + _spot_bump                                                                                           \
                 - _cuticle * 0.95f                                                                                     \
-                - _dyn_wrinkle * 1.45f                                                                                 \
+                - _dyn_wrinkle * mix(1.45f, 1.55f, _palmo)                                                             \
                 - _scar_grv * 1.75f;                                                                                   \
             float _fover = max(                                                                                        \
-                max(_scar_m, max(_areola_m * 0.6f, _white_roll)),                                                      \
-                max(max(_cuticle, clamp(_dyn_wrinkle, 0.0f, 1.0f)), max(_vein_bump, _tend_bump))                       \
+                max(_scar_m, max(_areola_m * 0.6f, max(_white_roll, _palmo * 0.85f))),                                 \
+                max(max(_cuticle, clamp(_dyn_wrinkle, 0.0f, 1.0f)), max(max(_vein_bump, _tend_bump), clamp(_spot_bump, 0.0f, 1.0f))) \
             );                                                                                                         \
             float _bboost = mix(_mac_coat.w, max(_mac_coat.w, 1.0f), _fover);                                          \
-            float _bscale = 0.00052f * _bboost * (1.0f - _stylize * 0.78f) * _cav_atten;                               \
+            float _bscale = 0.00056f * _bboost * (1.0f - _stylize * 0.78f) * _cav_atten;                               \
             _micro_n = perturb_normal_surface_gradient((world_pos), (tbn), _sheight, _bscale);                         \
         }                                                                                                              \
-        float _pore_rmod = (1.0f - _pores_pri) * 0.09f * _mac_coat.w * _detail_keep * _tension_relax;                  \
-        float _kdry = _jker_mask * 0.16f * _wk.z + _palmo * 0.13f;                                                     \
-        float _brough = mix(0.54f, 0.36f, _mac_coat.z * _sebum_zone)                                                   \
-            + _wk.x * 0.10f + _pore_rmod + _kdry - _stretch_strain * 0.07f + _dyn_wrinkle * 0.05f;                     \
-        _brough = mix(_brough, 0.40f, _areola_m * 0.45f);                                                              \
-        _brough = mix(_brough, 0.25f, _scar_m * 0.65f);                                                                \
-        float _lrough = mix(mix(0.40f, 0.16f, _mff.y), 0.075f, _wetline);                                              \
+        /* Stage 8: Toksvig/LEAN distance-filtered micro-slope variance -> perceptual roughness conservation */        \
+        float _toksvig_skin_r2 = (1.0f - _micro_vis) * (0.045f + 0.028f * _mac_coat.w + 0.025f * _wk.x)                \
+            * (1.0f - _lip_mask) * (1.0f - _nail_plate) * (1.0f - _palmo) * _detail_keep * _tension_relax;             \
+        float _toksvig_palmo_r2 = (1.0f - _palmo_ridge_vis) * mix(0.032f, 0.018f, _acral_callus)                       \
+            * _palmo * (1.0f - _nail_plate) * _detail_keep;                                                            \
+        float _sebum_ctrl = clamp(_mac_coat.z, 0.0f, 1.0f);                                                            \
+        float _pore_rmod = (1.0f - _pores_pri) * 0.075f * _mac_coat.w * _detail_keep * _tension_relax * (1.0f - _palmo);\
+        /* Non-glabrous dry/moist/oily primary roughness: clearly separated across sebum [0..1] + regional body variation */\
+        float _skin_sebum_eff = _sebum_ctrl * clamp(_sebum_zone * 1.15f + _sebum_ctrl * 0.26f, 0.0f, 1.0f);            \
+        float _dry_base_r = mix(0.65f, 0.56f, _is_head) + _wk.x * 0.09f;                                               \
+        float _oily_base_r = mix(0.42f, 0.34f, _is_head) + _wk.x * 0.05f;                                              \
+        float _non_glab_r = mix(_dry_base_r, _oily_base_r, _skin_sebum_eff)                                            \
+            + _pore_rmod + _bzones.z + _jker_mask * (1.0f - _palmo) * 0.14f * _wk.z                                    \
+            - _stretch_strain * 0.06f + _dyn_wrinkle * 0.05f + _spot_rdelta;                                           \
+        /* Stage 8B Glabrous palms & soles: velvety micro-matte keratin (`0.58..0.67`, ZERO waxy candle glaze!) */     \
+        float _pulp_vasc_01 = smoothstep(0.36f, 0.48f, _vasc_base);                                                    \
+        float _glabrous_r = mix(0.67f, 0.57f, clamp(_acral_callus * 0.75f + _pulp_vasc_01 * 0.45f, 0.0f, 1.0f))        \
+            - _sebum_ctrl * 0.06f + _wk.x * 0.06f + _dyn_wrinkle * 0.06f + _spot_rdelta;                               \
+        float _brough = mix(_non_glab_r, _glabrous_r, _palmo);                                                         \
+        _brough = sqrt(clamp(_brough * _brough + _toksvig_skin_r2 + _toksvig_palmo_r2, 0.01f, 0.94f));                 \
+        _brough = mix(_brough, 0.42f, _areola_m * 0.45f);                                                              \
+        _brough = mix(_brough, 0.26f, _scar_m * 0.65f);                                                                \
+        float _lrough = mix(mix(0.42f, 0.17f, _mff.y), 0.080f, _wetline);                                              \
         float _frough = mix(_brough, _lrough, _lip_mask);                                                              \
         _frough = mix(_frough, 0.135f, _nail_plate);                                                                   \
-        float _crough = clamp(mix(_frough, 0.62f, _stylize * 0.45f), 0.08f, 0.94f);                                    \
+        float _crough = clamp(mix(_frough, 0.62f, _stylize * 0.45f), 0.08f, 0.95f);                                    \
         float _aa_rough = apply_specular_aa(_crough, _smooth_n);                                                       \
         float _slobe_w = 0.0f;                                                                                         \
-        float _slobe_r = 0.22f;                                                                                        \
+        float _slobe_r = 0.34f;                                                                                        \
+        float _coat_conform = 0.78f;                                                                                   \
+        float _coat_f0 = 0.030f;                                                                                       \
         if (kSpecHasClearcoat) {                                                                                       \
+            /* Non-linear hydrolipidic sebum lobe: dry (`<0.10`) = 0.00; natural (`~0.34..0.48`) = subtle T-zone & upper chest; */\
+            /* oily (`>0.80`) = rich unmistakable dewy specular lobe across face and seborrhoeic body! */              \
+            float _sebum_curve = pow(max(_sebum_ctrl - 0.06f, 0.0f) / 0.94f, 1.45f);                                   \
+            float _skin_lobe = _sebum_curve * clamp(_sebum_zone * 0.56f + _sebum_curve * 0.34f, 0.0f, 0.82f)           \
+                * (1.0f - _palmo) * (1.0f - _jker_mask * 0.60f) * (1.0f - clamp(_bzones.z * 5.0f, 0.0f, 0.55f));       \
+            /* Stage 8B: Subtle non-waxy glabrous keratin satin (65% reduced vs Stage 8 to kill waxy sole sheen!) */  \
+            float _glabrous_eccrine = _palmo * (0.012f + 0.026f * _acral_callus + 0.022f * _pulp_vasc_01)              \
+                * (0.55f + 0.75f * _sebum_ctrl);                                                                       \
             _slobe_w = clamp(                                                                                          \
-                _mac_coat.z * _sebum_zone * 0.42f                                                                      \
-                    + _lip_mask * (_mff.y * 0.48f + _wetline * 0.42f)                                                  \
-                    + _white_roll * 0.18f                                                                              \
-                    + _vein_bump * 0.12f                                                                               \
-                    + _scar_m * 0.22f,                                                                                 \
-                0.0f, 0.76f                                                                                            \
+                _skin_lobe                                                                                             \
+                    + _glabrous_eccrine                                                                                \
+                    + _lip_mask * (_mff.y * 0.46f + _wetline * 0.44f)                                                  \
+                    + _white_roll * 0.14f                                                                              \
+                    + _vein_bump * 0.08f                                                                               \
+                    + _scar_m * 0.18f,                                                                                 \
+                0.0f, 0.78f                                                                                            \
             ) * (1.0f - _stylize * 0.65f)                                                                              \
               * (1.0f - _scalp_cov * 0.92f)                                                                            \
-              * (1.0f - _palmo * 0.85f)                                                                                \
-              * (1.0f - _jker_mask * 0.60f)                                                                            \
               * _cav_atten;                                                                                            \
             _slobe_w = mix(_slobe_w, 0.72f * (1.0f - _stylize * 0.45f), _nail_plate);                                  \
+            /* Broad organic lobe2 roughness (NO plastic clearcoat on normal skin or resting soles!) */                \
+            float _skin_cc_r = mix(0.42f, 0.21f, _sebum_curve) + (1.0f - _is_head) * 0.06f * (1.0f - _sebum_curve);    \
+            float _glab_cc_r = mix(0.46f, 0.38f, clamp(_acral_callus * 0.7f + _pulp_vasc_01 * 0.5f, 0.0f, 1.0f));      \
+            float _base_cc_r = mix(_skin_cc_r, _glab_cc_r, _palmo);                                                    \
+            _base_cc_r = sqrt(clamp(_base_cc_r * _base_cc_r + (_toksvig_skin_r2 + _toksvig_palmo_r2) * 0.85f, 0.015f, 0.68f));\
             _slobe_r = mix(                                                                                            \
-                mix(0.22f, 0.095f, max(_mac_coat.z, _lip_mask * max(_mff.y, _wetline))),                               \
+                mix(_base_cc_r, mix(0.18f, 0.085f, _wetline), _lip_mask),                                              \
                 0.055f,                                                                                                \
                 _nail_plate                                                                                            \
             );                                                                                                         \
+            _coat_conform = mix(0.84f, 0.44f, clamp(_sebum_curve * 1.15f, 0.0f, 1.0f));                                \
+            _coat_conform = mix(_coat_conform, 0.86f, _palmo);                                                         \
+            _coat_conform = mix(_coat_conform, mix(0.32f, 0.10f, _wetline), _lip_mask);                                \
+            _coat_conform = mix(_coat_conform, 0.04f, _nail_plate);                                                    \
+            _coat_f0 = mix(mix(0.028f, 0.036f, _sebum_curve), 0.042f, max(_nail_plate, _wetline * 0.75f));             \
         }                                                                                                              \
-        float _refl = mix(mix(0.36f, 0.48f, _slobe_w), 0.54f, _nail_plate);                                            \
-        float _thin_z = clamp(_trans_mask * (1.0f - _jker_mask * 0.6f), 0.0f, 1.0f);                                   \
-        float _thick_k = clamp(_jker_mask * 0.75f + _palmo * 0.55f + _nail_plate * 0.75f, 0.0f, 1.0f);                 \
+        /* Calibrated stratum corneum IOR 1.38..1.42 (`F0 ≈ 0.025..0.031`, nails `0.044`) */                           \
+        float _refl = mix(mix(0.38f, 0.43f, clamp(_slobe_w + _acral_callus * 0.12f, 0.0f, 1.0f)), 0.525f, _nail_plate);\
+        /* Stage 8B: Rough-surface corneocyte & vellus grazing Fresnel micro-occlusion (`f90`, `coat_f90`): */         \
+        /* prevents unbroken white plastic rim-glare bands on cylindrical limbs while keeping on-axis oil/nails crisp! */\
+        float _f90 = mix(clamp(1.04f - _aa_rough * 0.86f, 0.18f, 0.90f), 1.0f, max(_nail_plate, _wetline));            \
+        float _coat_f90 = mix(clamp(1.02f - _slobe_r * 1.15f, 0.20f, 0.88f), 1.0f, max(_nail_plate, _wetline));        \
+        /* Stage 8B (Iter 2): Balanced palmoplantar keratin SSS damping (`_thick_k = 0.42..0.76`) eliminates */        \
+        /* rusty orange-brown heel/thenar terminator blotches while keeping warm living depth in pulps & pads! */      \
+        float _thin_z = clamp(_trans_mask * (1.0f - _jker_mask * 0.65f) * (1.0f - _palmo * 0.82f) + _palmo * _pulp_vasc_01 * 0.14f, 0.0f, 1.0f);\
+        float _thick_k = clamp(_jker_mask * (1.0f - _palmo) * 0.72f + _palmo * (0.42f + 0.36f * _acral_callus) + _nail_plate * 0.75f, 0.0f, 1.0f);\
         float _sss_eff = kSpecHasSubsurface                                                                            \
-            ? clamp(_sss_par.w * (1.0f - _thick_k * 0.65f) / max(sqrt(max(_slab.w, 0.05f)), 0.45f), 0.0f, 1.35f)       \
+            ? clamp(_sss_par.w * (1.0f - _thick_k * 0.64f) / max(sqrt(max(_slab.w, 0.05f)), 0.45f), 0.0f, 1.35f)       \
             : 0.0f;                                                                                                    \
         float _raw_ao = clamp(                                                                                         \
             _cav_atten * (1.0f - _orb_dark * 0.18f) * (1.0f - _scalp_cov * 0.68f) * (1.0f - _canopy_sh * 0.75f),       \
@@ -1238,17 +1795,27 @@ struct ComposableTissueEval {
         float _curv = clamp((_dn_len / _dp_len) * 0.0095f, 0.0f, 1.0f);                                                \
         float _sel_w = clamp((mat_expr).light_hint_highlight.w, 0.0f, 1.0f);                                           \
         float3 _lit_alb = (_sel_w > 0.001f) ? mix(_albedo, float3(0.92f, 0.16f, 0.14f), _sel_w * 0.45f) : _albedo;     \
+        float3 _extra_rad = (_sel_w > 0.001f) ? (float3(0.92f, 0.16f, 0.14f) * (_sel_w * 0.22f)) : float3(0.0f);       \
+        if (kSpecHasLocalizedSpots) {                                                                                  \
+            _extra_rad += _spot_extra_rad;                                                                             \
+            eval_tissue_region_highlight((mat_expr).region_highlight, _raw_ref, _lit_alb, _extra_rad);                 \
+        }                                                                                                              \
         float _thick_m = mix(0.028f, 0.0042f, _thin_z) * clamp(_slab.w, 0.35f, 2.0f);                                  \
         float _ndotv = clamp(dot(_micro_n, (V)), 0.0f, 1.0f);                                                          \
         float _fmask = (1.0f - _lip_mask) * (1.0f - _palmo) * (1.0f - _scar_m)                                         \
             * (1.0f - _papilla_m) * (1.0f - _nail_plate) * (1.0f - _scalp_cov * 0.85f);                                \
+        float3 _coat_n = safe_norm3(mix(_smooth_n, _micro_n, _coat_conform), _smooth_n);                               \
         (out_ev).lit_albedo = _lit_alb;                                                                                \
         (out_ev).smooth_n = _smooth_n;                                                                                 \
         (out_ev).world_micro_n = _micro_n;                                                                             \
+        (out_ev).coat_n = _coat_n;                                                                                     \
         (out_ev).f0 = float3(compute_dielectric_f0(_refl));                                                            \
+        (out_ev).f90 = _f90;                                                                                           \
         (out_ev).aa_rough = _aa_rough;                                                                                 \
-        (out_ev).sebum_cc = clamp(_slobe_w * 0.55f, 0.0f, 0.78f);                                                      \
-        (out_ev).sebum_cc_rough = clamp(apply_specular_aa(max(_slobe_r, 0.16f), _smooth_n), 0.16f, 0.50f);             \
+        (out_ev).sebum_cc = clamp(_slobe_w * 0.62f, 0.0f, 0.78f);                                                      \
+        (out_ev).sebum_cc_rough = clamp(apply_specular_aa(max(_slobe_r, 0.06f), _coat_n), 0.06f, 0.58f);               \
+        (out_ev).coat_f0 = _coat_f0;                                                                                   \
+        (out_ev).coat_f90 = _coat_f90;                                                                                 \
         (out_ev).raw_ao = _raw_ao;                                                                                     \
         (out_ev).curvature = _curv;                                                                                    \
         (out_ev).sss_eff = _sss_eff;                                                                                   \
@@ -1257,10 +1824,10 @@ struct ComposableTissueEval {
         (out_ev).sss_scatter_rgb = _sss_par.xyz;                                                                       \
         (out_ev).thin_gate = kSpecHasSubsurface ? (_thin_z * _thin_z) : 0.0f;                                          \
         (out_ev).fuzz_grazing = kSpecHasSubsurface                                                                     \
-            ? (pow(max(1.0f - _ndotv, 0.0f), 4.2f) * clamp(_mff.w, 0.0f, 1.5f) * 0.09f * _fmask * (1.0f - _stylize * 0.5f))\
+            ? (pow(max(1.0f - _ndotv, 0.0f), 4.2f) * clamp(_mff.w, 0.0f, 1.5f) * 0.095f * _fmask * (1.0f - _stylize * 0.5f))\
             : 0.0f;                                                                                                    \
         (out_ev).fuzz_tint = mix(float3(0.95f, 0.88f, 0.80f), _lit_alb + float3(0.12f), 0.45f);                        \
-        (out_ev).extra_radiance = (_sel_w > 0.001f) ? (float3(0.92f, 0.16f, 0.14f) * (_sel_w * 0.22f)) : float3(0.0f); \
+        (out_ev).extra_radiance = _extra_rad;                                                                          \
     } while (false)
 
 #endif // PRIMAT_RENDER3D_COMPOSITIONAL_SHARED_H

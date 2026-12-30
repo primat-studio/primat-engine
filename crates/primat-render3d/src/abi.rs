@@ -2,7 +2,7 @@
 //! matching `shaders/common_shared.h` 1:1 across Metal 3.1 and Vulkan 1.4.
 
 use bytemuck::{Pod, Zeroable};
-use primat_view3d::{DebugViewMode, MAX_TUBULAR_SEGMENTS};
+use primat_view3d::{DebugViewMode, MAX_LOCALIZED_TISSUE_SPOTS, MAX_TUBULAR_SEGMENTS};
 
 // ============================================================================
 // Constants & Enumerations (matching shaders/common_shared.h)
@@ -52,7 +52,8 @@ pub const FC_HAS_NORMAL_TEX: usize = 10;
 pub const FC_HAS_ORM_TEX: usize = 11;
 pub const FC_HAS_EMISSIVE_TEX: usize = 12;
 pub const FC_ALPHA_MASKED: usize = 13;
-pub const FC_SPECIALIZATION_COUNT: usize = 14;
+pub const FC_HAS_LOCALIZED_SPOTS: usize = 14;
+pub const FC_SPECIALIZATION_COUNT: usize = 15;
 
 pub const DEBUG_VIEW_FINAL: u32 = 0;
 pub const DEBUG_VIEW_ALBEDO: u32 = 1;
@@ -77,6 +78,10 @@ pub const DEBUG_VIEW_FIBER_DIFFUSE: u32 = 14;
 pub const DEBUG_VIEW_FIBER_SPECULAR: u32 = 15;
 pub const DEBUG_VIEW_FIBER_TRANSMISSION: u32 = 16;
 pub const DEBUG_VIEW_LINEAR_DEPTH: u32 = 17;
+pub const DEBUG_VIEW_WIREFRAME: u32 = 18;
+pub const DEBUG_VIEW_POINT_CLOUD: u32 = 19;
+pub const DEBUG_VIEW_CLAY: u32 = 20;
+pub const DEBUG_VIEW_XRAY: u32 = 21;
 
 pub const FRAME_FLAG_HAS_SCREEN_AO: u32 = 1 << 0;
 pub const FRAME_FLAG_HAS_CONTACT_SHADOWS: u32 = 1 << 1;
@@ -93,6 +98,7 @@ pub const PART_FLAG_SCREEN_SSS: u32 = 1 << 2;
 pub const PART_FLAG_ALPHA_MASKED: u32 = 1 << 3;
 pub const PART_FLAG_TRANSPARENT: u32 = 1 << 4;
 pub const PART_FLAG_ALPHA_TO_COVERAGE: u32 = 1 << 5;
+pub const PART_FLAG_INDEX_U16: u32 = 1 << 6;
 
 pub const STD_TEX_FLAG_ALBEDO: u32 = 1 << 0;
 pub const STD_TEX_FLAG_NORMAL: u32 = 1 << 1;
@@ -181,6 +187,10 @@ pub const fn debug_view_mode_to_gpu(mode: DebugViewMode) -> u32 {
         DebugViewMode::FiberSpecularOnly => DEBUG_VIEW_FIBER_SPECULAR,
         DebugViewMode::FiberTransmissionOnly => DEBUG_VIEW_FIBER_TRANSMISSION,
         DebugViewMode::LinearDepth => DEBUG_VIEW_LINEAR_DEPTH,
+        DebugViewMode::Wireframe => DEBUG_VIEW_WIREFRAME,
+        DebugViewMode::PointCloud => DEBUG_VIEW_POINT_CLOUD,
+        DebugViewMode::Clay => DEBUG_VIEW_CLAY,
+        DebugViewMode::XRay => DEBUG_VIEW_XRAY,
     }
 }
 
@@ -373,9 +383,35 @@ pub struct GpuTubularSegment {
     pub axial_bounds: [f32; 4],
 }
 
+/// Discrete localized pigmented/raised surface spot for [`GpuComposableTissueMaterial`] (64 bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct GpuLocalizedTissueSpot {
+    /// `xyz = canonical reference_pos`, `w = radius_m`
+    pub pos_radius: [f32; 4],
+    /// `xyz = current surface normal` (0 to skip gate), `w = aspect_ratio`
+    pub normal_aspect: [f32; 4],
+    /// `x = pigment_density`, `y = pigment_warmth`, `z = elevation_m`, `w = border_softness`
+    pub pigment_elev: [f32; 4],
+    /// `x = angle_rad`, `y = irregularity`, `z = selected_highlight`, `w = shape_seed`
+    pub shape_sel: [f32; 4],
+}
+
+/// Interactive 3D ellipsoidal region highlight for [`GpuComposableTissueMaterial`] (48 bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+pub struct GpuTissueRegionHighlight {
+    /// `xyz = center_ref`, `w = active (0/1)`
+    pub center_active: [f32; 4],
+    /// `xyz = inv_half_extents (1/rx, 1/ry, 1/rz)`, `w = bilateral_mirror_x (0/1)`
+    pub inv_extents_mirror: [f32; 4],
+    /// `xyz = color_rgb`, `w = alpha`
+    pub color_alpha: [f32; 4],
+}
+
 /// Class 6: Composable multi-layer biological tissue material with Beer-Lambert chromophores,
-/// surface micro-relief, landmarks, CPU-precomputed scar segment, and 20 CPU-precomputed 3D tubular
-/// relief segments (2,608 bytes, 16-byte aligned).
+/// surface micro-relief, landmarks, CPU-precomputed scar segment, 20 CPU-precomputed 3D tubular
+/// relief segments, interactive 3D region highlight, and 32 localized spots (4,720 bytes, 16-byte aligned).
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuComposableTissueMaterial {
@@ -427,6 +463,12 @@ pub struct GpuComposableTissueMaterial {
     pub tubular_meta: [f32; 4],
     /// 20 CPU-precomputed tubular segments (`20 * 112 = 2,240` bytes).
     pub segments: [GpuTubularSegment; MAX_TUBULAR_SEGMENTS],
+    /// `x = active_localized_spot_count`, `yzw = 0.0`
+    pub spot_meta: [f32; 4],
+    /// Interactive 3D region highlight (`48` bytes).
+    pub region_highlight: GpuTissueRegionHighlight,
+    /// 32 localized surface spots (`32 * 64 = 2,048` bytes).
+    pub localized_spots: [GpuLocalizedTissueSpot; MAX_LOCALIZED_TISSUE_SPOTS],
 }
 
 impl Default for GpuComposableTissueMaterial {
@@ -593,11 +635,16 @@ const _: () = assert!(std::mem::size_of::<GpuTubularSegment>() == 112);
 const _: () = assert!(std::mem::offset_of!(GpuTubularSegment, ab_inv_len_sq) == 32);
 const _: () = assert!(std::mem::offset_of!(GpuTubularSegment, axial_bounds) == 96);
 
-const _: () = assert!(std::mem::size_of::<GpuComposableTissueMaterial>() == 2608);
+const _: () = assert!(std::mem::size_of::<GpuLocalizedTissueSpot>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuTissueRegionHighlight>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuComposableTissueMaterial>() == 4720);
 const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, scar_ab_inv_len_sq) == 304);
 const _: () = assert!(
     std::mem::offset_of!(GpuComposableTissueMaterial, light_hint_highlight) == 320
 );
+const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, spot_meta) == 2608);
+const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, region_highlight) == 2624);
+const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, localized_spots) == 2672);
 const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, tubular_meta) == 352);
 const _: () = assert!(std::mem::offset_of!(GpuComposableTissueMaterial, segments) == 368);
 

@@ -63,10 +63,12 @@ impl ForwardPsoKey {
     }
 }
 
-/// Fixed per-sample-count forward pipelines for fibers and skybox.
+/// Fixed per-sample-count forward pipelines for fibers, clay, and skybox.
 pub struct FixedForwardSet {
     pub fiber_core: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub fiber_fringe: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub clay_main: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    pub clay_fiber: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub skybox: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
@@ -91,9 +93,16 @@ pub struct MetalPipelines {
     pub depth_velocity_masked_unlit: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub depth_velocity_fiber: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 
-    // Additive Overdraw Debug pipelines (1x RGBA16Float, ONE + ONE)
+    // Additive Overdraw & X-Ray Debug pipelines (1x RGBA16Float, ONE + ONE)
     pub overdraw_main: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
     pub overdraw_fiber: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pub xray_main: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    pub xray_fiber: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+
+    // Portable Wireframe & Point Cloud pipelines (1x RGBA16Float + Depth32Float)
+    pub wireframe_main: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    pub pointcloud_depth: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
+    pub points_main: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
 
     // SSS mask pass pipelines (`vs_forward_main` + `fs_skin_mask`, 1x R8Unorm + Depth32Float read)
     pub skin_mask: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 2],
@@ -197,7 +206,7 @@ impl MetalPipelines {
             0,
         )?;
 
-        // Additive overdraw debug pipelines
+        // Additive overdraw & X-Ray debug pipelines
         let overdraw_main = [
             build_additive_overdraw_pipeline(dev, &library, "vs_forward_main", "fs_forward_overdraw", 0)?,
             build_additive_overdraw_pipeline(
@@ -210,6 +219,98 @@ impl MetalPipelines {
         ];
         let overdraw_fiber =
             build_additive_overdraw_pipeline(dev, &library, "vs_forward_fiber", "fs_forward_overdraw", 0)?;
+        let xray_main = [
+            build_additive_overdraw_pipeline(dev, &library, "vs_forward_main", "fs_forward_xray", 0)?,
+            build_additive_overdraw_pipeline(
+                dev,
+                &library,
+                "vs_forward_main",
+                "fs_forward_xray",
+                disp_bit,
+            )?,
+        ];
+        let xray_fiber =
+            build_additive_overdraw_pipeline(dev, &library, "vs_forward_fiber", "fs_forward_xray", 0)?;
+
+        // Portable Wireframe & Point Cloud diagnostic pipelines (1x)
+        let wireframe_main = [
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_wireframe",
+                "fs_forward_wireframe",
+                0,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_wireframe",
+                "fs_forward_wireframe",
+                disp_bit,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+        ];
+        let pointcloud_depth = [
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_main",
+                "fs_forward_pointcloud_depth",
+                0,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_main",
+                "fs_forward_pointcloud_depth",
+                disp_bit,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+        ];
+        let points_main = [
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_points",
+                "fs_forward_points",
+                0,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+            build_render_pipeline_specialized(
+                dev,
+                &library,
+                "vs_forward_points",
+                "fs_forward_points",
+                disp_bit,
+                MTLPixelFormat::RGBA16Float,
+                Some(MTLPixelFormat::Depth32Float),
+                1,
+                false,
+                false,
+            )?,
+        ];
 
         // SSS mask pipelines (`vs_forward_main` + `fs_skin_mask`)
         let skin_mask = [
@@ -295,6 +396,11 @@ impl MetalPipelines {
             depth_velocity_fiber,
             overdraw_main,
             overdraw_fiber,
+            xray_main,
+            xray_fiber,
+            wireframe_main,
+            pointcloud_depth,
+            points_main,
             skin_mask,
             fixed_forward_sets,
             specialized_forward: HashMap::new(),
@@ -359,7 +465,7 @@ impl MetalPipelines {
             self.fixed_forward_sets.insert(1, set);
         }
 
-        if !plan.run_overdraw {
+        if !plan.run_overdraw && !plan.run_xray && !plan.run_wireframe && !plan.run_point_cloud && !plan.run_clay {
             for item in &plan.opaque_draws {
                 let key = ForwardPsoKey::for_opaque_item(item, active_samples);
                 self.ensure_forward_pso(device, key)?;
@@ -442,6 +548,33 @@ impl MetalPipelines {
     pub fn overdraw_main_pso(&self, spec_bits: u32) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         let idx = usize::from((spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
         &self.overdraw_main[idx]
+    }
+
+    #[inline]
+    pub fn xray_main_pso(&self, spec_bits: u32) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        let idx = usize::from((spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
+        &self.xray_main[idx]
+    }
+
+    #[inline]
+    pub fn wireframe_main_pso(&self, spec_bits: u32) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        let idx = usize::from((spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
+        &self.wireframe_main[idx]
+    }
+
+    #[inline]
+    pub fn pointcloud_depth_pso(
+        &self,
+        spec_bits: u32,
+    ) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        let idx = usize::from((spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
+        &self.pointcloud_depth[idx]
+    }
+
+    #[inline]
+    pub fn points_main_pso(&self, spec_bits: u32) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        let idx = usize::from((spec_bits & (1u32 << FC_HAS_VERTEX_DISPLACEMENT)) != 0);
+        &self.points_main[idx]
     }
 }
 
@@ -573,6 +706,7 @@ fn build_fixed_forward_set(
 ) -> Result<FixedForwardSet, GpuError> {
     let hdr = MTLPixelFormat::RGBA16Float;
     let depth = Some(MTLPixelFormat::Depth32Float);
+    let disp_bit = 1u32 << FC_HAS_VERTEX_DISPLACEMENT;
     Ok(FixedForwardSet {
         fiber_core: build_render_pipeline_specialized(
             device,
@@ -596,6 +730,44 @@ fn build_fixed_forward_set(
             depth,
             sample_count,
             true,
+            false,
+        )?,
+        clay_main: [
+            build_render_pipeline_specialized(
+                device,
+                lib,
+                "vs_forward_main",
+                "fs_forward_clay",
+                0,
+                hdr,
+                depth,
+                sample_count,
+                false,
+                false,
+            )?,
+            build_render_pipeline_specialized(
+                device,
+                lib,
+                "vs_forward_main",
+                "fs_forward_clay",
+                disp_bit,
+                hdr,
+                depth,
+                sample_count,
+                false,
+                false,
+            )?,
+        ],
+        clay_fiber: build_render_pipeline_specialized(
+            device,
+            lib,
+            "vs_forward_fiber",
+            "fs_forward_clay",
+            0,
+            hdr,
+            depth,
+            sample_count,
+            false,
             false,
         )?,
         skybox: build_render_pipeline_specialized(

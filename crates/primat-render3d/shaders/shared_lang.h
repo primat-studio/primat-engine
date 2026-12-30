@@ -57,6 +57,7 @@ constant bool kRawSpecHasNormalTex          [[function_constant(10)]];
 constant bool kRawSpecHasOrmTex             [[function_constant(11)]];
 constant bool kRawSpecHasEmissiveTex        [[function_constant(12)]];
 constant bool kRawSpecAlphaMasked           [[function_constant(13)]];
+constant bool kRawSpecHasLocalizedSpots     [[function_constant(14)]];
 
 constant bool kSpecHasVertexDisplacement = is_function_constant_defined(kRawSpecHasVertexDisplacement) ? kRawSpecHasVertexDisplacement : false;
 constant bool kSpecHasTubularRelief      = is_function_constant_defined(kRawSpecHasTubularRelief)      ? kRawSpecHasTubularRelief      : false;
@@ -72,6 +73,7 @@ constant bool kSpecHasNormalTex          = is_function_constant_defined(kRawSpec
 constant bool kSpecHasOrmTex             = is_function_constant_defined(kRawSpecHasOrmTex)             ? kRawSpecHasOrmTex             : false;
 constant bool kSpecHasEmissiveTex        = is_function_constant_defined(kRawSpecHasEmissiveTex)        ? kRawSpecHasEmissiveTex        : false;
 constant bool kSpecAlphaMasked           = is_function_constant_defined(kRawSpecAlphaMasked)           ? kRawSpecAlphaMasked           : false;
+constant bool kSpecHasLocalizedSpots     = is_function_constant_defined(kRawSpecHasLocalizedSpots)     ? kRawSpecHasLocalizedSpots     : false;
 
 #else // Vulkan GLSL 460
 
@@ -145,6 +147,7 @@ layout(constant_id = 10) const bool kSpecHasNormalTex          = false;
 layout(constant_id = 11) const bool kSpecHasOrmTex             = false;
 layout(constant_id = 12) const bool kSpecHasEmissiveTex        = false;
 layout(constant_id = 13) const bool kSpecAlphaMasked           = false;
+layout(constant_id = 14) const bool kSpecHasLocalizedSpots     = false;
 
 #endif // __METAL_VERSION__
 

@@ -3,7 +3,7 @@
 use primat_gpu::vulkan_sys::vk;
 use primat_gpu::{BufferId, FrameTransaction, GpuError, TextureId, TextureUsage, VulkanGpu};
 
-use crate::abi::{MAT_CLASS_STANDARD, MAT_CLASS_UNLIT};
+use crate::abi::{MAT_CLASS_FIBER, MAT_CLASS_STANDARD, MAT_CLASS_UNLIT};
 use crate::environment::EnvironmentAssets;
 use crate::mesh_cache::MeshCache;
 use crate::plan::{FramePlan3d, PlannedDrawItem};
@@ -114,6 +114,12 @@ pub fn encode_forward_pass(
 
     let eff_clear = if plan.run_overdraw {
         [0.0, 0.0, 0.0, 0.0]
+    } else if plan.run_xray {
+        [0.010, 0.014, 0.022, 1.0]
+    } else if plan.run_wireframe {
+        [0.018, 0.022, 0.030, 1.0]
+    } else if plan.run_point_cloud {
+        [0.016, 0.020, 0.028, 1.0]
     } else {
         clear_color
     };
@@ -251,6 +257,277 @@ pub fn encode_forward_pass(
                 )?;
                 draw_calls += dc;
                 triangles += tris;
+            }
+            return Ok(());
+        }
+
+        if plan.run_xray {
+            for item in plan.opaque_draws.iter().chain(plan.transparent_draws.iter()) {
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::XRayMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                });
+                let (dc, tris) = encode_single_forward_draw_vk(
+                    gpu,
+                    desc,
+                    slot,
+                    cmd,
+                    pso,
+                    &mut last_pso,
+                    bufs.standard_mats,
+                    dummy_aux_vk,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            for item in &plan.masked_fiber_draws {
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::XRayFiber,
+                    cull: RasterCullKey::fiber(item),
+                });
+                let (dc, tris) = encode_single_forward_draw_vk(
+                    gpu,
+                    desc,
+                    slot,
+                    cmd,
+                    pso,
+                    &mut last_pso,
+                    bufs.fiber_mats,
+                    dummy_aux_vk,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            return Ok(());
+        }
+
+        if plan.run_wireframe {
+            let white_view = gpu.vk_image_info(env.dummy_white_rgba8)?.default_view;
+            let flat_n_view = gpu.vk_image_info(env.dummy_flat_normal_rgba8)?.default_view;
+            let mat_vk = gpu.vk_buffer(bufs.standard_mats)?;
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                let Some(mesh) = meshes.get(item.mesh_id) else {
+                    continue;
+                };
+                if mesh.index_count == 0 {
+                    continue;
+                }
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::WireframeMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                });
+                if pso != last_pso {
+                    unsafe {
+                        gpu.vk_device()
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
+                    }
+                    last_pso = pso;
+                }
+                let base_vk = gpu.vk_buffer(mesh.base_vb)?;
+                let aux_vk = match mesh.aux_vb {
+                    Some(id) => gpu.vk_buffer(id)?,
+                    None => dummy_aux_vk,
+                };
+                let ib_vk = gpu.vk_buffer(mesh.ib)?;
+                let set1 = allocate_scene_set1(
+                    gpu,
+                    desc,
+                    slot,
+                    &item.uniforms,
+                    base_vk,
+                    aux_vk,
+                    ib_vk,
+                    mat_vk,
+                    white_view,
+                    flat_n_view,
+                    white_view,
+                    white_view,
+                )?;
+                unsafe {
+                    gpu.vk_device().cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        desc.scene_pipeline_layout,
+                        1,
+                        &[set1],
+                        &[],
+                    );
+                    gpu.vk_device().cmd_draw(cmd, mesh.index_count, 1, 0, 0);
+                }
+                draw_calls += 1;
+                triangles += mesh.triangle_count();
+            }
+            return Ok(());
+        }
+
+        if plan.run_point_cloud {
+            for item in &plan.opaque_draws {
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::PointCloudDepth {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                });
+                let (dc, tris) = encode_single_forward_draw_vk(
+                    gpu,
+                    desc,
+                    slot,
+                    cmd,
+                    pso,
+                    &mut last_pso,
+                    bufs.standard_mats,
+                    dummy_aux_vk,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            let white_view = gpu.vk_image_info(env.dummy_white_rgba8)?.default_view;
+            let flat_n_view = gpu.vk_image_info(env.dummy_flat_normal_rgba8)?.default_view;
+            let mat_vk = gpu.vk_buffer(bufs.standard_mats)?;
+            for item in plan.opaque_draws.iter().chain(plan.masked_fiber_draws.iter()) {
+                let Some(mesh) = meshes.get(item.mesh_id) else {
+                    continue;
+                };
+                let pt_count = if item.material_class == MAT_CLASS_FIBER {
+                    mesh.vertex_count / 2
+                } else {
+                    mesh.vertex_count
+                };
+                if pt_count == 0 {
+                    continue;
+                }
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::PointsMain {
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey {
+                        double_sided: true,
+                        mirrored_winding: false,
+                    },
+                });
+                if pso != last_pso {
+                    unsafe {
+                        gpu.vk_device()
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
+                    }
+                    last_pso = pso;
+                }
+                let base_vk = gpu.vk_buffer(mesh.base_vb)?;
+                let aux_vk = match mesh.aux_vb {
+                    Some(id) => gpu.vk_buffer(id)?,
+                    None => dummy_aux_vk,
+                };
+                let set1 = allocate_scene_set1(
+                    gpu,
+                    desc,
+                    slot,
+                    &item.uniforms,
+                    base_vk,
+                    aux_vk,
+                    base_vk,
+                    mat_vk,
+                    white_view,
+                    flat_n_view,
+                    white_view,
+                    white_view,
+                )?;
+                unsafe {
+                    gpu.vk_device().cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        desc.scene_pipeline_layout,
+                        1,
+                        &[set1],
+                        &[],
+                    );
+                    gpu.vk_device().cmd_draw(cmd, pt_count * 6, 1, 0, 0);
+                }
+                draw_calls += 1;
+                triangles += (pt_count as u64) * 2;
+            }
+            return Ok(());
+        }
+
+        if plan.run_clay {
+            for item in &plan.opaque_draws {
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::ClayMain {
+                        sample_count: active_samples,
+                        disp: has_disp(item.spec_bits),
+                    },
+                    cull: RasterCullKey::from_item(item),
+                });
+                let (dc, tris) = encode_single_forward_draw_vk(
+                    gpu,
+                    desc,
+                    slot,
+                    cmd,
+                    pso,
+                    &mut last_pso,
+                    bufs.standard_mats,
+                    dummy_aux_vk,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            for item in &plan.masked_fiber_draws {
+                let pso = pipelines.aux_pso(AuxPsoKey {
+                    kind: AuxPassKind::ClayFiber {
+                        sample_count: active_samples,
+                    },
+                    cull: RasterCullKey::fiber(item),
+                });
+                let (dc, tris) = encode_single_forward_draw_vk(
+                    gpu,
+                    desc,
+                    slot,
+                    cmd,
+                    pso,
+                    &mut last_pso,
+                    bufs.fiber_mats,
+                    dummy_aux_vk,
+                    env,
+                    scene,
+                    meshes,
+                    item,
+                )?;
+                draw_calls += dc;
+                triangles += tris;
+            }
+            if draw_skybox {
+                let sky_pso = pipelines.skybox_pso(active_samples);
+                if sky_pso != last_pso {
+                    unsafe {
+                        gpu.vk_device()
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sky_pso);
+                    }
+                    last_pso = sky_pso;
+                }
+                unsafe {
+                    gpu.vk_device().cmd_draw(cmd, 3, 1, 0, 0);
+                }
+                draw_calls += 1;
+                triangles += 1;
             }
             return Ok(());
         }

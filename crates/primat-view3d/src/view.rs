@@ -291,6 +291,14 @@ pub enum DebugViewMode {
     FiberTransmissionOnly = 16,
     /// Perceptual linear camera-space depth buffer diagnostic visualization.
     LinearDepth = 17,
+    /// Portable anti-aliased polygon wireframe overlay over depth-occluding matte interior.
+    Wireframe = 18,
+    /// Diagnostic vertex / point-cloud visualization of actual mesh vertices.
+    PointCloud = 19,
+    /// Neutral matte sculptor clay shading with full scene lighting, shadows, and AO.
+    Clay = 20,
+    /// Diagnostic order-independent X-Ray Fresnel transparency for inspecting internal geometry.
+    XRay = 21,
 }
 
 impl DebugViewMode {

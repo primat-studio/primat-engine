@@ -1305,6 +1305,9 @@ fragment float4 fs_forward_composable_tissue(
         ev.world_micro_n, V, saux.diffuse_normal, ev.lit_albedo, ev.f0, 0.0f, ev.aa_rough,
         combined_ao, ev.sebum_cc, ev.sebum_cc_rough, dfg, energy_comp
     );
+    // Stage 8B: Rough-surface corneocyte & vellus grazing Fresnel micro-occlusion on IBL specular
+    float ibl_nov = clamp(dot(ev.world_micro_n, V), 0.0f, 1.0f);
+    ibl.specular *= mix(ev.f90, 1.0f, pow(ibl_nov, 0.65f));
 
     float pre_exposure = frame.env_params.z;
     bool recv_shadows = (part.material_index_flags.w != 0u);
@@ -1344,19 +1347,23 @@ fragment float4 fs_forward_composable_tissue(
         float NoV = max(dot(ev.world_micro_n, V), 1e-4f);
         float3 H = safe_norm3(V + ls.L, ev.world_micro_n);
         float LoH = clamp(dot(ls.L, H), 0.0f, 1.0f);
-        float3 F = F_Schlick(LoH, ev.f0, 1.0f);
+        float3 F = F_Schlick(LoH, ev.f0, ev.f90);
 
         float coat_atten = 1.0f;
         if (kSpecHasClearcoat && ev.sebum_cc > 1e-3f && ndotl_macro > 1e-5f) {
-            float3 H_s = safe_norm3(V + ls.L, ev.smooth_n);
-            float NoH_s = clamp(dot(ev.smooth_n, H_s), 0.0f, 1.0f);
-            float LoH_s = clamp(dot(ls.L, H_s), 0.0f, 1.0f);
-            float cc_alpha = perceptual_to_alpha(ev.sebum_cc_rough);
-            float Dc = D_GGX(NoH_s, cc_alpha);
-            float Vc = V_Kelemen(LoH_s);
-            float Fc = F_Schlick_scalar(LoH_s, 0.038f, 1.0f) * ev.sebum_cc;
-            coat_atten = 1.0f - Fc;
-            direct_specular += float3(Dc * Vc * Fc) * (lit_illum * max(ndotl_macro, 0.0f));
+            float ndotl_coat = max(dot(ev.coat_n, ls.L), 0.0f);
+            if (ndotl_coat > 1e-5f) {
+                float NoV_c = max(dot(ev.coat_n, V), 1e-4f);
+                float3 H_c = safe_norm3(V + ls.L, ev.coat_n);
+                float NoH_c = clamp(dot(ev.coat_n, H_c), 0.0f, 1.0f);
+                float LoH_c = clamp(dot(ls.L, H_c), 0.0f, 1.0f);
+                float cc_alpha = perceptual_to_alpha(ev.sebum_cc_rough);
+                float Dc = D_GGX(NoH_c, cc_alpha);
+                float Vc = V_SmithGGXCorrelated(NoV_c, ndotl_coat, cc_alpha);
+                float Fc = F_Schlick_scalar(LoH_c, ev.coat_f0, ev.coat_f90) * ev.sebum_cc;
+                coat_atten = 1.0f - Fc;
+                direct_specular += float3(Dc * Vc * Fc) * (lit_illum * ndotl_coat);
+            }
         }
 
         float3 eff_ndotl = float3(ndotl_micro);
@@ -1598,6 +1605,294 @@ fragment float4 fs_forward_mineralized_wet(
 fragment float4 fs_forward_overdraw(ForwardVSOut in [[stage_in]]) {
     (void)in;
     return float4(0.125f, 0.125f, 0.125f, 1.0f);
+}
+
+// ============================================================================
+// Diagnostic Shading Modes: Clay, X-Ray, Portable Wireframe & Point Cloud
+// ============================================================================
+
+fragment float4 fs_forward_clay(
+    ForwardVSOut                   in            [[stage_in]],
+    constant FrameUniforms&        frame         [[buffer(R3D_FB_FRAME)]],
+    constant PartUniforms&         part          [[buffer(R3D_FB_PART)]],
+    device const GpuLight*         lights        [[buffer(R3D_FB_LIGHTS)]],
+    device const GpuShadowCascade* cascades      [[buffer(R3D_FB_SHADOWS)]],
+    device const uint*             light_indices [[buffer(R3D_FB_LIGHT_INDICES)]],
+    texturecube<float>             ibl_cube      [[texture(R3D_FT_IBL_CUBE)]],
+    texture2d<float>               dfg_lut       [[texture(R3D_FT_DFG_LUT)]],
+    depth2d_array<float>           shadow_maps   [[texture(R3D_FT_SHADOW_MAPS)]],
+    texture2d<float>               screen_ao_tex [[texture(R3D_FT_SCREEN_AO)]],
+    sampler                        linear_clamp  [[sampler(R3D_FS_LINEAR_CLAMP)]],
+    sampler                        shadow_cmp    [[sampler(R3D_FS_SHADOW_CMP)]],
+    bool                           is_front_face [[front_facing]]
+) {
+    uint mat_class = part.material_index_flags.y;
+    float3 N;
+    float3 clay_albedo;
+    if (mat_class == kMatClassFiber) {
+        float cross_u = clamp(in.uv0.x, 0.0f, 1.0f) * 2.0f - 1.0f;
+        if (abs(cross_u) > 0.92f) {
+            r3d_discard();
+        }
+        float3 T_w = safe_norm3(in.aux0.xyz, float3(0.0f, -1.0f, 0.0f));
+        float3 side_w = safe_norm3(in.world_bitangent, float3(1.0f, 0.0f, 0.0f));
+        float3 base_n = safe_norm3(in.world_normal, float3(0.0f, 1.0f, 0.0f));
+        float z_cyl = sqrt(max(1.0f - cross_u * cross_u, 0.0f));
+        N = safe_norm3(side_w * cross_u + base_n * z_cyl, base_n);
+        (void)T_w;
+        clay_albedo = float3(0.28f, 0.26f, 0.24f);
+    } else {
+        float3x3 tbn = reconstruct_tbn(in, is_front_face);
+        N = tbn[2];
+        clay_albedo = (mat_class == kMatClassMineralizedWet)
+            ? float3(0.45f, 0.43f, 0.40f)
+            : float3(0.38f, 0.36f, 0.34f);
+    }
+
+    float3 V = camera_view_dir_world(frame, in.world_pos);
+    float aa_rough = apply_specular_aa(0.50f, N);
+    float3 f0 = float3(0.036f);
+
+    ScreenAuxSample saux = sample_screen_aux(frame, screen_ao_tex, linear_clamp, in.position.xy, N);
+
+    float2 dfg;
+    float3 energy_comp;
+    IblResult ibl = evaluate_ibl(
+        frame, ibl_cube, dfg_lut, linear_clamp,
+        N, V, saux.diffuse_normal, clay_albedo, f0, 0.0f, aa_rough,
+        saux.screen_ao, 0.0f, 0.5f, dfg, energy_comp
+    );
+
+    float pre_exposure = frame.env_params.z;
+    bool recv_shadows = (part.material_index_flags.w != 0u);
+    int key_shadow_idx = (frame.key_light_dir_shadow.w >= -0.25f) ? int(frame.key_light_dir_shadow.w + 0.5f) : -1;
+
+    float3 direct_total = float3(0.0f);
+    uint light_count = get_active_light_count(frame, part);
+    for (uint i = 0u; i < light_count; ++i) {
+        uint lidx = get_active_light_index(part, light_indices, i);
+        GpuLight light = lights[lidx];
+        LightSample ls = evaluate_light(light, in.world_pos, pre_exposure);
+        if (max(ls.illuminance.r, max(ls.illuminance.g, ls.illuminance.b)) <= 1e-6f) {
+            continue;
+        }
+        float vis = 1.0f;
+        if (recv_shadows && ls.shadow_idx >= 0) {
+            vis = eval_shadow_vis_msl(
+                frame, cascades, shadow_maps, linear_clamp, shadow_cmp,
+                ls.shadow_idx, in.world_pos, N, ls.L,
+                light.shadow_bias_normal_penumbra.z, in.position.xy
+            );
+            if (ls.shadow_idx == key_shadow_idx) {
+                vis = min(vis, saux.contact_shadow);
+            }
+        }
+        SurfaceShadingResult brdf = evaluate_direct_pbr(
+            N, V, ls.L, clay_albedo, f0, 0.0f, aa_rough,
+            energy_comp, 0.0f, 0.5f, ls.illuminance * vis
+        );
+        direct_total += brdf.diffuse + brdf.specular;
+    }
+
+    return float4(direct_total + ibl.diffuse + ibl.specular, 1.0f);
+}
+
+fragment float4 fs_forward_xray(
+    ForwardVSOut            in            [[stage_in]],
+    constant FrameUniforms& frame         [[buffer(R3D_FB_FRAME)]],
+    constant PartUniforms&  part          [[buffer(R3D_FB_PART)]]
+) {
+    uint mat_class = part.material_index_flags.y;
+    float3 N = safe_norm3(in.world_normal, float3(0.0f, 1.0f, 0.0f));
+    float3 V = camera_view_dir_world(frame, in.world_pos);
+    float ndotv = clamp(abs(dot(N, V)), 0.0f, 1.0f);
+    float rim = pow(max(1.0f - ndotv, 0.0f), 2.15f);
+
+    float3 rgb;
+    if (mat_class == kMatClassMineralizedWet) {
+        rgb = float3(1.00f, 0.78f, 0.40f) * (rim * 0.42f + 0.065f);
+    } else if (mat_class == kMatClassRefractiveChamber) {
+        rgb = float3(0.42f, 0.85f, 1.00f) * (rim * 0.34f + 0.045f);
+    } else if (mat_class == kMatClassDielectricShell) {
+        rgb = float3(0.30f, 0.68f, 0.90f) * (rim * 0.14f + 0.010f);
+    } else if (mat_class == kMatClassFiber) {
+        float cross_u = clamp(in.uv0.x, 0.0f, 1.0f) * 2.0f - 1.0f;
+        float cov = clamp(1.0f - cross_u * cross_u, 0.0f, 1.0f);
+        rgb = float3(0.45f, 0.42f, 0.40f) * (0.018f * cov);
+    } else {
+        rgb = float3(0.28f, 0.68f, 0.94f) * (rim * 0.22f + 0.020f);
+    }
+    return float4(rgb, 1.0f);
+}
+
+struct WireframeVSOut {
+    float4 position [[position]];
+    float3 world_pos;
+    float3 world_normal;
+    float3 bary;
+};
+
+vertex WireframeVSOut vs_forward_wireframe(
+    device const GpuBaseVertex*               base_verts  [[buffer(R3D_VB_BASE)]],
+    device const GpuAuxVertex*                aux_verts   [[buffer(R3D_VB_AUX)]],
+    constant FrameUniforms&                   frame       [[buffer(R3D_VB_FRAME)]],
+    constant PartUniforms&                    part        [[buffer(R3D_VB_PART)]],
+    device const GpuComposableTissueMaterial* tissue_mats [[buffer(R3D_VB_TISSUE_MATERIALS)]],
+    device const uint*                        index_words [[buffer(R3D_VB_PREV_BASE)]],
+    uint                                      vid         [[vertex_id]]
+) {
+    uint vi;
+    if ((part.light_slice_and_ids.w & kPartFlagIndexU16) != 0u) {
+        uint word = index_words[vid >> 1u];
+        vi = ((vid & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    } else {
+        vi = index_words[vid];
+    }
+
+    GpuBaseVertex v = base_verts[vi];
+    float3 world_pos = (part.world_mat * float4(v.pos_pad.xyz, 1.0f)).xyz;
+    float3 world_n = safe_norm3((part.normal_mat * float4(v.normal_pad.xyz, 0.0f)).xyz, float3(0.0f, 1.0f, 0.0f));
+
+    if (part.material_index_flags.z != 0u && kSpecHasVertexDisplacement) {
+        GpuAuxVertex a = aux_verts[vi];
+        float disp_m = 0.0f;
+        R3D_EVAL_TISSUE_VERTEX_DISPLACEMENT(
+            tissue_mats[part.material_index_flags.x], a.attr0, v.color0, v.uv1, disp_m
+        );
+        if (disp_m > 1e-6f) {
+            world_pos += world_n * disp_m;
+        }
+    }
+
+    uint corner = vid % 3u;
+    WireframeVSOut out;
+    out.position = frame.view_proj * float4(world_pos, 1.0f);
+    out.world_pos = world_pos;
+    out.world_normal = world_n;
+    out.bary = (corner == 0u) ? float3(1.0f, 0.0f, 0.0f)
+             : ((corner == 1u) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f));
+    return out;
+}
+
+fragment float4 fs_forward_wireframe(
+    WireframeVSOut          in            [[stage_in]],
+    constant FrameUniforms& frame         [[buffer(R3D_FB_FRAME)]],
+    constant PartUniforms&  part          [[buffer(R3D_FB_PART)]],
+    bool                    is_front_face [[front_facing]]
+) {
+    float3 N = safe_norm3(in.world_normal, float3(0.0f, 1.0f, 0.0f));
+    if (!is_front_face) {
+        N = -N;
+    }
+    float3 V = camera_view_dir_world(frame, in.world_pos);
+    float hemi = clamp(dot(N, safe_norm3(V + float3(0.25f, 0.45f, 0.25f), V)) * 0.5f + 0.5f, 0.0f, 1.0f);
+    float3 fill_rgb = mix(float3(0.030f, 0.036f, 0.046f), float3(0.085f, 0.098f, 0.118f), hemi);
+
+    uint mat_class = part.material_index_flags.y;
+    float3 line_rgb = float3(0.68f, 0.84f, 0.98f);
+    if (mat_class == kMatClassMineralizedWet) {
+        line_rgb = float3(0.96f, 0.86f, 0.54f);
+    } else if (mat_class == kMatClassRefractiveChamber) {
+        line_rgb = float3(0.46f, 0.90f, 0.98f);
+    } else if (mat_class == kMatClassFiber) {
+        line_rgb = float3(0.76f, 0.68f, 0.54f);
+    }
+
+    float3 d = max(r3d_fwidth(in.bary), float3(1e-5f));
+    float3 a3 = smoothstep(float3(0.0f), d * 1.25f, in.bary);
+    float edge = 1.0f - min(a3.x, min(a3.y, a3.z));
+
+    return float4(mix(fill_rgb, line_rgb, edge), 1.0f);
+}
+
+fragment float4 fs_forward_pointcloud_depth(
+    ForwardVSOut            in            [[stage_in]],
+    constant FrameUniforms& frame         [[buffer(R3D_FB_FRAME)]],
+    bool                    is_front_face [[front_facing]]
+) {
+    float3 N = safe_norm3(in.world_normal, float3(0.0f, 1.0f, 0.0f));
+    if (!is_front_face) {
+        N = -N;
+    }
+    float3 V = camera_view_dir_world(frame, in.world_pos);
+    float rim = pow(clamp(1.0f - abs(dot(N, V)), 0.0f, 1.0f), 2.5f);
+    float3 base = float3(0.026f, 0.030f, 0.038f) + float3(0.035f, 0.050f, 0.068f) * rim;
+    return float4(base, 1.0f);
+}
+
+struct PointCloudVSOut {
+    float4 position [[position]];
+    float2 local_xy;
+    float3 color_rgb;
+};
+
+vertex PointCloudVSOut vs_forward_points(
+    device const GpuBaseVertex*               base_verts  [[buffer(R3D_VB_BASE)]],
+    device const GpuAuxVertex*                aux_verts   [[buffer(R3D_VB_AUX)]],
+    constant FrameUniforms&                   frame       [[buffer(R3D_VB_FRAME)]],
+    constant PartUniforms&                    part        [[buffer(R3D_VB_PART)]],
+    device const GpuComposableTissueMaterial* tissue_mats [[buffer(R3D_VB_TISSUE_MATERIALS)]],
+    uint                                      vid         [[vertex_id]]
+) {
+    uint mat_class = part.material_index_flags.y;
+    uint stride = (mat_class == kMatClassFiber) ? 2u : 1u;
+    uint pt_idx = (vid / 6u) * stride;
+    uint corner = vid % 6u;
+
+    GpuBaseVertex v = base_verts[pt_idx];
+    float3 world_pos = (part.world_mat * float4(v.pos_pad.xyz, 1.0f)).xyz;
+    float3 world_n = safe_norm3((part.normal_mat * float4(v.normal_pad.xyz, 0.0f)).xyz, float3(0.0f, 1.0f, 0.0f));
+
+    if (part.material_index_flags.z != 0u && kSpecHasVertexDisplacement) {
+        GpuAuxVertex a = aux_verts[pt_idx];
+        float disp_m = 0.0f;
+        R3D_EVAL_TISSUE_VERTEX_DISPLACEMENT(
+            tissue_mats[part.material_index_flags.x], a.attr0, v.color0, v.uv1, disp_m
+        );
+        if (disp_m > 1e-6f) {
+            world_pos += world_n * disp_m;
+        }
+    }
+
+    float4 clip = frame.view_proj * float4(world_pos, 1.0f);
+    float2 q;
+    if (corner == 0u)      { q = float2(-1.0f, -1.0f); }
+    else if (corner == 1u) { q = float2( 1.0f, -1.0f); }
+    else if (corner == 2u) { q = float2( 1.0f,  1.0f); }
+    else if (corner == 3u) { q = float2(-1.0f, -1.0f); }
+    else if (corner == 4u) { q = float2( 1.0f,  1.0f); }
+    else                   { q = float2(-1.0f,  1.0f); }
+
+    float radius_px = (mat_class == kMatClassFiber) ? 1.15f : 1.65f;
+    float2 ndc_off = q * (radius_px * 2.0f) * frame.viewport_size_inv.zw;
+    clip.xy += ndc_off * clip.w;
+    clip.z = min(clip.z + 0.00035f * clip.w, clip.w);
+
+    float3 V = camera_view_dir_world(frame, world_pos);
+    float facing = clamp(abs(dot(world_n, V)) * 0.55f + 0.45f, 0.35f, 1.0f);
+    float3 col = float3(0.48f, 0.86f, 1.00f);
+    if (mat_class == kMatClassMineralizedWet) {
+        col = float3(1.00f, 0.84f, 0.46f);
+    } else if (mat_class == kMatClassRefractiveChamber) {
+        col = float3(0.54f, 0.96f, 0.72f);
+    } else if (mat_class == kMatClassFiber) {
+        col = float3(0.88f, 0.72f, 0.52f);
+    }
+
+    PointCloudVSOut out;
+    out.position = clip;
+    out.local_xy = q;
+    out.color_rgb = col * facing;
+    return out;
+}
+
+fragment float4 fs_forward_points(PointCloudVSOut in [[stage_in]]) {
+    float r = length(in.local_xy);
+    if (r > 1.0f) {
+        r3d_discard();
+    }
+    float aa = 1.0f - smoothstep(0.65f, 1.0f, r);
+    return float4(in.color_rgb * aa, 1.0f);
 }
 
 fragment float4 fs_skin_mask(ForwardVSOut in [[stage_in]]) {

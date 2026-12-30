@@ -7,20 +7,22 @@ use glam::Vec3;
 use primat_gpu::TextureViewId;
 use primat_view3d::{
     ComposableTissueMaterialDesc, DielectricShellMaterialDesc, FiberMaterialDesc,
-    LayeredSurfaceMaterialDesc, MAX_TUBULAR_SEGMENTS, MaterialAlphaMode, MaterialDesc, MaterialId,
-    MaterialSpecializationFlags, MineralizedWetSurfaceMaterialDesc, RefractiveChamberMaterialDesc,
-    StandardMaterialDesc, TubularSegmentKind, UnlitMaterialDesc, WetSurfaceMaterialDesc,
+    LayeredSurfaceMaterialDesc, MAX_LOCALIZED_TISSUE_SPOTS, MAX_TUBULAR_SEGMENTS,
+    MaterialAlphaMode, MaterialDesc, MaterialId, MaterialSpecializationFlags,
+    MineralizedWetSurfaceMaterialDesc, RefractiveChamberMaterialDesc, StandardMaterialDesc,
+    TubularSegmentKind, UnlitMaterialDesc, WetSurfaceMaterialDesc,
 };
 
 use crate::abi::{
     GpuComposableTissueMaterial, GpuDielectricShellMaterial, GpuFiberMaterial,
-    GpuLayeredSurfaceMaterial, GpuMineralizedWetMaterial, GpuRefractiveChamberMaterial,
-    GpuStandardMaterial, GpuTubularSegment, GpuUnlitMaterial, GpuWetSurfaceMaterial,
-    MAT_CLASS_COMPOSABLE_TISSUE, MAT_CLASS_DIELECTRIC_SHELL, MAT_CLASS_FIBER,
-    MAT_CLASS_LAYERED_SURFACE, MAT_CLASS_MINERALIZED_WET, MAT_CLASS_REFRACTIVE_CHAMBER,
-    MAT_CLASS_STANDARD, MAT_CLASS_UNLIT, MAT_CLASS_WET_SURFACE, SHELL_MODE_LIQUID_MENISCUS,
-    SHELL_MODE_REFRACTIVE_DOME, STD_TEX_FLAG_ALBEDO, STD_TEX_FLAG_EMISSIVE, STD_TEX_FLAG_NORMAL,
-    STD_TEX_FLAG_ORM, STD_TEX_FLAG_USE_VERTEX_COLOR,
+    GpuLayeredSurfaceMaterial, GpuLocalizedTissueSpot, GpuMineralizedWetMaterial,
+    GpuRefractiveChamberMaterial, GpuStandardMaterial, GpuTissueRegionHighlight,
+    GpuTubularSegment, GpuUnlitMaterial, GpuWetSurfaceMaterial, MAT_CLASS_COMPOSABLE_TISSUE,
+    MAT_CLASS_DIELECTRIC_SHELL, MAT_CLASS_FIBER, MAT_CLASS_LAYERED_SURFACE,
+    MAT_CLASS_MINERALIZED_WET, MAT_CLASS_REFRACTIVE_CHAMBER, MAT_CLASS_STANDARD, MAT_CLASS_UNLIT,
+    MAT_CLASS_WET_SURFACE, SHELL_MODE_LIQUID_MENISCUS, SHELL_MODE_REFRACTIVE_DOME,
+    STD_TEX_FLAG_ALBEDO, STD_TEX_FLAG_EMISSIVE, STD_TEX_FLAG_NORMAL, STD_TEX_FLAG_ORM,
+    STD_TEX_FLAG_USE_VERTEX_COLOR,
 };
 
 /// Optional per-slot texture bindings and coverage flags for `StandardMaterialDesc`.
@@ -686,10 +688,12 @@ pub fn pack_composable_tissue(m: &ComposableTissueMaterialDesc) -> GpuComposable
             sf.radial_landmark_sym_pos[0],
             sf.radial_landmark_sym_pos[1],
             sf.radial_landmark_sym_pos[2],
-            if sf.radial_landmark_enabled {
-                1.0
-            } else {
+            if !sf.radial_landmark_enabled {
                 0.0
+            } else if sf.radial_landmark_papilla_radius_m > 1e-4 {
+                sf.radial_landmark_papilla_radius_m.clamp(0.001, 0.20)
+            } else {
+                1.0
             },
         ],
         landmarks_params: [
@@ -725,6 +729,75 @@ pub fn pack_composable_tissue(m: &ComposableTissueMaterialDesc) -> GpuComposable
             0.0,
         ],
         segments: gpu_segments,
+        spot_meta: {
+            let mut spot_n = 0usize;
+            for sp in m.active_localized_spots() {
+                if sp.radius_m > 1e-5 {
+                    spot_n += 1;
+                }
+            }
+            [spot_n as f32, 0.0, 0.0, 0.0]
+        },
+        region_highlight: {
+            let rh = &m.region_highlight;
+            if rh.is_active() {
+                GpuTissueRegionHighlight {
+                    center_active: [rh.center_ref[0], rh.center_ref[1], rh.center_ref[2], 1.0],
+                    inv_extents_mirror: [
+                        1.0 / rh.half_extents_m[0].max(1e-4),
+                        1.0 / rh.half_extents_m[1].max(1e-4),
+                        1.0 / rh.half_extents_m[2].max(1e-4),
+                        if rh.bilateral_mirror_x { 1.0 } else { 0.0 },
+                    ],
+                    color_alpha: [
+                        rh.color_rgb[0].clamp(0.0, 4.0),
+                        rh.color_rgb[1].clamp(0.0, 4.0),
+                        rh.color_rgb[2].clamp(0.0, 4.0),
+                        rh.alpha.clamp(0.0, 1.0),
+                    ],
+                }
+            } else {
+                GpuTissueRegionHighlight::default()
+            }
+        },
+        localized_spots: {
+            let mut gpu_spots = [GpuLocalizedTissueSpot::default(); MAX_LOCALIZED_TISSUE_SPOTS];
+            let mut dst = 0usize;
+            for sp in m.active_localized_spots() {
+                if sp.radius_m <= 1e-5 || dst >= MAX_LOCALIZED_TISSUE_SPOTS {
+                    continue;
+                }
+                let n_raw = Vec3::from_array(sp.surface_normal);
+                let n = if n_raw.is_finite() && n_raw.length_squared() > 1e-6 {
+                    n_raw.normalize().to_array()
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                gpu_spots[dst] = GpuLocalizedTissueSpot {
+                    pos_radius: [
+                        sp.reference_pos[0],
+                        sp.reference_pos[1],
+                        sp.reference_pos[2],
+                        sp.radius_m.clamp(0.0003, 0.08),
+                    ],
+                    normal_aspect: [n[0], n[1], n[2], sp.aspect_ratio.clamp(0.4, 2.5)],
+                    pigment_elev: [
+                        sp.pigment_density.clamp(0.0, 1.0),
+                        sp.pigment_warmth.clamp(0.0, 1.0),
+                        sp.elevation_m.clamp(0.0, 0.004),
+                        sp.border_softness.clamp(0.05, 1.0),
+                    ],
+                    shape_sel: [
+                        sp.angle_rad,
+                        sp.irregularity.clamp(0.0, 1.0),
+                        sp.selected_highlight.clamp(0.0, 1.0),
+                        sp.shape_seed,
+                    ],
+                };
+                dst += 1;
+            }
+            gpu_spots
+        },
     }
 }
 
@@ -806,8 +879,8 @@ pub fn pack_refractive_chamber(m: &RefractiveChamberMaterialDesc) -> GpuRefracti
             s.aperture_dilation,
         ],
         zone_scales_tints: [
-            p.iris_scale.clamp(0.78, 1.25),
-            s.iris_scale.clamp(0.78, 1.25),
+            p.iris_scale.clamp(0.65, 1.40),
+            s.iris_scale.clamp(0.65, 1.40),
             p.substrate_tint.clamp(-1.0, 1.0),
             s.substrate_tint.clamp(-1.0, 1.0),
         ],

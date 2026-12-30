@@ -196,7 +196,9 @@ fn abi_struct_sizes_match_msl() {
     assert_eq!(size_of::<GpuFiberMaterial>(), 48);
     assert_eq!(size_of::<GpuUnlitMaterial>(), 32);
     assert_eq!(size_of::<GpuTubularSegment>(), 112);
-    assert_eq!(size_of::<GpuComposableTissueMaterial>(), 2608);
+    assert_eq!(size_of::<GpuLocalizedTissueSpot>(), 64);
+    assert_eq!(size_of::<GpuTissueRegionHighlight>(), 48);
+    assert_eq!(size_of::<GpuComposableTissueMaterial>(), 4720);
     assert_eq!(size_of::<GpuRefractiveChamberMaterial>(), 224);
     assert_eq!(size_of::<GpuMineralizedWetMaterial>(), 272);
 
